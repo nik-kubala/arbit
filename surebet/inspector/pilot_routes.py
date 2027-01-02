@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import calendar
+from dataclasses import asdict
 import copy
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
@@ -53,6 +54,7 @@ from ..execution.pilot_contracts import (
     AUTO_RELOGIN_BOOKMAKERS,
     AUTO_RELOGIN_BOOKMAKERS_SET,
     PILOT_ACTIVE_HOURS_START_LOCAL,
+    PILOT_POLICY_LEGACY, PILOT_POLICY_V2, PILOT_V2_LIMITS,
     PILOT_KEEPALIVE_STATUSES,
     PilotConflictError,
     SESSION_BOOKMAKERS,
@@ -165,6 +167,7 @@ _FORWARDED_HEADERS: tuple[str, ...] = ("X-Forwarded-For", "X-Forwarded-Host", "X
 _CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
     (
         "mode",
+        "pilot_policy",
         "live_enabled",
         "dry_run",
         "max_stake_eur",
@@ -1028,6 +1031,11 @@ def _normalize_status_response(
         if isinstance(today_count_raw, int) and not isinstance(today_count_raw, bool) and today_count_raw >= 0
         else 0
     )
+    policy = raw.get("pilot_policy", PILOT_POLICY_LEGACY)
+    if type(policy) is not str or policy not in (PILOT_POLICY_LEGACY, PILOT_POLICY_V2):
+        policy = "unknown"
+    v2 = policy == PILOT_POLICY_V2
+    counts = raw.get("pilot_tickets_today")
     max_stake_raw = raw.get("max_stake_eur", HARD_MAX_STAKE_EUR)
     max_stake_eur = (
         max_stake_raw
@@ -1038,6 +1046,8 @@ def _normalize_status_response(
     )
 
     blockers: list[str] = []
+    if policy == "unknown":
+        blockers.append("pilot_policy_unknown")
     if not master_env_live:
         blockers.append("master_env_disabled")
     if halted:
@@ -1139,8 +1149,12 @@ def _normalize_status_response(
         ),
         "today_count": today_count,
         "daily_limit": HARD_DAILY_LIMIT,
-        "max_stake_eur": max_stake_eur,
-        "hard_max_stake_eur": HARD_MAX_STAKE_EUR,
+        "pilot_policy": policy,
+        "pilot_policy_limits": asdict(PILOT_V2_LIMITS) if v2 else None,
+        "pilot_tickets_today": {book: counts[book] for book in LIVE_CAPABILITIES
+                                if type(counts) is dict and type(counts.get(book)) is int and counts[book] >= 0},
+        "max_stake_eur": PILOT_V2_LIMITS.total_cents // 100 if v2 else max_stake_eur,
+        "hard_max_stake_eur": PILOT_V2_LIMITS.total_cents // 100 if v2 else HARD_MAX_STAKE_EUR,
         "whole_euro_only": True,
         "can_enable_live": can_enable_live,
         "enable_live_blockers": blockers,
@@ -1994,6 +2008,11 @@ def _validate_config_patch(payload: dict[str, Any]) -> dict[str, Any]:
 
     out: dict[str, Any] = {}
 
+    if "pilot_policy" in payload:
+        value = payload["pilot_policy"]
+        if keys != {"pilot_policy"} or type(value) is not str or value not in (PILOT_POLICY_LEGACY, PILOT_POLICY_V2):
+            raise PilotApiError(400, "invalid_field", "Politiku zmeňte samostatne.", {"field": "pilot_policy"})
+        return {"pilot_policy": value}
     if "mode" in payload:
         m = payload["mode"]
         if not isinstance(m, str) or m not in CONFIG_MODES:

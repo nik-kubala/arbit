@@ -36,6 +36,7 @@ OWNER_UID = 0
 PILOT_COSTS_FILE = OWNER_FILE.with_name("pilot-costs.json")
 PILOT_DB_ENV = "PHASE_B_PILOT_DB"
 PILOT_MIN_IDENTITY_SCORE = 60
+MIN_RAM_GIB = 9
 EXEC_GUARD = Path("/run/surebet-phase-b-exec-guard/active")
 MEMINFO = Path("/proc/meminfo")
 CPU_PSI = Path("/proc/pressure/cpu")
@@ -177,14 +178,41 @@ def _metrics():
     return int(ram[1]), averages[0]
 
 
+def _deployment_clear(env):
+    return (env.get("PHASE_B_LIVE_EXECUTION") == "1"
+            and env.get("PHASE_B_KILL_SWITCH", "0") == "0"
+            and env.get("PHASE_B_EXECUTION_MODE", "live") == "live")
+
+
+def _check_resources(env):
+    raw = env.get("PHASE_B_MIN_MEM_AVAILABLE_GIB", str(MIN_RAM_GIB))
+    if type(raw) is not str or not re.fullmatch("[0-9]{1,20}", raw) or int(raw) < MIN_RAM_GIB:
+        raise PreflightDenied("metrics_unavailable")
+    ram, psi = _metrics()
+    if type(ram) is not int or ram < 0 or type(psi) is not Decimal or not 0 <= psi < 35:
+        raise PreflightDenied("metrics_unavailable")
+    if ram < int(raw) * 1024**2:
+        raise PreflightDenied("ram_insufficient")
+
+
+def pilot_admission_clear(env):
+    """Local admission ceiling only. Never substitutes for a reservation or a press check."""
+    try:
+        if not _deployment_clear(env) or not _guard_clear():
+            return False
+        _check_resources(env)
+        return True
+    except (OSError, ValueError, ArithmeticError, PreflightDenied):
+        return False
+
+
 def _master_clear():
-    if (os.getenv("PHASE_B_LIVE_EXECUTION") != "1" or os.getenv("PHASE_B_KILL_SWITCH", "0") != "0"
-            or os.getenv("PHASE_B_REQUIRE_HW_SENTINEL", "1") != "1"
-            or os.getenv("PHASE_B_EXECUTION_MODE", "live") != "live"):
+    """The legacy one-shot issuer still requires its separate, expiring operator file."""
+    if not _deployment_clear(os.environ):
         return False
     # No inherited interpreter, path overrides, test switches or shell startup files.
     env = {"PATH": "/usr/bin:/bin", "PHASE_B_LIVE_EXECUTION": os.environ["PHASE_B_LIVE_EXECUTION"],
-           "PHASE_B_MIN_MEM_AVAILABLE_GIB": os.getenv("PHASE_B_MIN_MEM_AVAILABLE_GIB", "12")}
+           "PHASE_B_MIN_MEM_AVAILABLE_GIB": os.getenv("PHASE_B_MIN_MEM_AVAILABLE_GIB", str(MIN_RAM_GIB))}
     return subprocess.run(
         ["/bin/bash", MASTER, "--mode=live"], env=env, timeout=2, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -257,11 +285,7 @@ class FinancialPreflight:
                             or type(route[1]) is not str or route[:2] != (key, "proxy") or route[2] is not True):
                         raise PreflightDenied(reason)
                 reason = "metrics_unavailable"
-                ram_kib, psi = _metrics()
-                if type(ram_kib) is not int or ram_kib < 0 or type(psi) is not Decimal or not 0 <= psi < 35:
-                    raise PreflightDenied(reason)
-                if ram_kib < 12 * 1024 * 1024:
-                    raise PreflightDenied("ram_insufficient")
+                _check_resources(os.environ)
                 reason = "approval_invalid"
                 if _master_clear() is not True:
                     raise PreflightDenied(reason)
@@ -492,11 +516,13 @@ class PilotPreflight:
     assigned proxy and, once a page was used, the browser running through it.
     """
 
-    def __init__(self, attempt_id, pilot_path, *, safety_clear, route_clear):
+    def __init__(self, attempt_id, pilot_path, *, safety_clear, route_clear, env, draining):
         self._attempt_id = attempt_id
         self._path = pilot_path
         self._safety_clear = safety_clear
         self._route_clear = route_clear
+        self._env = env
+        self._draining = draining
         self._action = threading.Lock()
         self._closed = False
         self._grant = None
@@ -591,18 +617,19 @@ class PilotPreflight:
                 self._expires = min(self._expires, started + (grant.expires_at - now))
                 self.approval_expires_at = min(self.approval_expires_at, grant.expires_at)
                 self._last_at = now
-                if self._safety_clear() is not True or not _guard_clear():
+                if self._safety_clear() is not True or not (_guard_clear() or self._draining()):
                     raise PreflightDenied(reason)
                 reason = "account_route_missing"
                 for name in books:
                     if self._route_clear(name, submit is not None or name == book) is not True:
                         raise PreflightDenied(reason)
                 reason = "metrics_unavailable"
-                # The master check owns the memory floor; CPU pressure is vetoed here as well.
-                if not 0 <= _metrics()[1] < 35:
-                    raise PreflightDenied(reason)
+                if not self._draining():
+                    _check_resources(self._env)
                 reason = "master_not_armed"
-                if _master_clear() is not True:
+                # v2 uses the operator's durable LIVE switch (verified by _load),
+                # bounded by this service's deployment settings at every press.
+                if not _deployment_clear(self._env):
                     raise PreflightDenied(reason)
                 reason = "approval_invalid"
                 # The reservation must survive the slow probes; read the claim last.
@@ -613,7 +640,8 @@ class PilotPreflight:
                 if submit is not None and current.claim_current(
                         self._path, submit["leg"], submit["intent_id"], time.time()) is not True:
                     raise PreflightDenied("claim_invalid")
-                if self._safety_clear() is not True or not _guard_clear():
+                if (self._safety_clear() is not True or not (_guard_clear() or self._draining())
+                        or not _deployment_clear(self._env)):
                     raise PreflightDenied(reason)
                 self._mono = time.monotonic()
                 if not started <= self._mono < self._expires:

@@ -93,10 +93,11 @@ def check_pilot_stakes(stakes, costs, limits=PILOT_V2_LIMITS):
         raise NetVeto("attempt_loss_limit")
 
 
-def fresh_hedge(accepted, confirmed, now, kickoff):
+def fresh_hedge(accepted, confirmed, now, kickoff, *, pilot_v2=False):
     # After the first fill, only the re-read of the hedge can prove its price.
     return (all(type(t) in (float, int) and isfinite(t) for t in (accepted, confirmed, now, kickoff))
-            and 0 < accepted <= confirmed <= now < min(confirmed + 15, kickoff))
+            and 0 < accepted <= confirmed <= now < kickoff
+            and (pilot_v2 is True or now < confirmed + 15))
 
 
 def eligible(net, total, bp):

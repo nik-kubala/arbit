@@ -2332,7 +2332,7 @@ class ArbSearch:
             fx = hit[0]
             head = bridge.native_event(fx, bk, leg["source"])
             if (fx.live or fx.identity_conflict or bridge._fixture_reason(fx, snap.now)
-                    or head is None or head.identity_conflict or head.id not in members
+                    or fx.sport != leg.get("sport") or head is None or head.identity_conflict or head.id not in members
                     or confidence.header_key(head) != confidence.header_key(members[head.id])
                     or head.esport_game != members[head.id].esport_game or fx.start != leg["native_start"]):
                 return None
@@ -4127,8 +4127,9 @@ class ArbSearch:
                          "native_start": fx.start if fx else None, "native_competition": fx.competition if fx else None,
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,
                          "selection_name": s.name if s else None, "type_id": m.type_id if m else None,
-                         **({"sport": getattr(fx, "sport", None), "rules_version": getattr(m, "rules_version", None)}
-                            if proof is not None else {}),
+                         # The native sport belongs to the event even when there is no settlement proof.
+                         **({"sport": getattr(fx, "sport", None)} if not live else {}),
+                         **({"rules_version": getattr(m, "rules_version", None)} if proof is not None else {}),
                          "semantics": _sem_dict(m.semantics) if m is not None and m.semantics else None})
             if (not live and leg.bookmaker == "TipsportSK" and sb.event.sport == "soccer"
                     and m and m.type_id == "ASIAN_TOTAL-1/1"):

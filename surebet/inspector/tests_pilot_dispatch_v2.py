@@ -56,12 +56,13 @@ class PilotDispatchV2(unittest.TestCase):
         self.assertEqual(self.hub.push(book, batch.source, contract.to_json(batch)).status, "applied")
         self.seq[i] = prev + 1
 
-    def scan(self, *, provisional=False, price=2.10):
+    def scan(self, *, provisional=False, price=2.10, numeric_ids=False):
         now = self.clock()
         for i in range(2):
             market = replace(_totals(2.5, 1.8 if i else price, price if i else 1.8),
                              type_id="unknown", observed_at=now - 3, confirmed_at=now - 3)
-            fx = contract.Fixture(f"f{i}", "Alfa FC - Beta United", "soccer", now, 300.0, (market,),
+            fid = str(50000 + i) if numeric_ids else f"f{i}"
+            fx = contract.Fixture(fid, "Alfa FC - Beta United", "soccer", now, 300.0, (market,),
                                   sport="soccer", home="Alfa FC", away="Beta United", start=now + 400,
                                   competition="Liga", refs={} if provisional else {"sportradar": "999"})
             if not i:
@@ -74,6 +75,24 @@ class PilotDispatchV2(unittest.TestCase):
     def claim(self):
         opps, _, current = self.snapshots[-1]
         return bool(opps) and current(self.key)
+
+    def test_native_candidate_without_rules_reaches_gate_before_refresh(self):
+        from ..execution.pilot_engine import PilotGate
+        from ..execution.pilot_exec_bridge import arb_opp_to_pilot_opportunity
+        self.scan(provisional=True, numeric_ids=True)
+        (view,), _, current = self.snapshots[0]
+        self.assertTrue(current(view["key"]))
+        self.assertIsNone(view["settlement_proof"])
+        opp = arb_opp_to_pilot_opportunity(view, now_ts=self.clock(), pilot_v2=True)
+        self.assertIsNotNone(opp)
+        self.assertFalse(opp.identity_verified)
+        self.assertTrue(all(leg.confirmed_at is None for leg in opp.legs))
+        gate = PilotGate.evaluate(opp, now_ts=self.clock(), dry_run=True, pilot_v2=True,
+                                  allow_unverified_pilot=False, max_stake_eur=25)
+        self.assertTrue(gate.allowed, gate.blocks)
+        self.assertIn("settlement_proof_missing", gate.warnings)
+        self.row["legs"][0]["sport"] = "basketball"
+        self.assertFalse(current(view["key"]))
 
     def test_initial_handoff_before_trigger_without_publication(self):
         self.scan(provisional=True)

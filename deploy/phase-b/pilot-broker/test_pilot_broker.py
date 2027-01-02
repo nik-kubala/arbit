@@ -287,7 +287,7 @@ class TestFinancialPreflight(unittest.TestCase):
                 self.denied("approval_invalid", plan=plan)
 
     def test_exact_metrics_never_round_up_or_default(self):
-        self.mem.write_text("MemAvailable: 12582911 kB\n")
+        self.mem.write_text("MemAvailable: 9437183 kB\n")
         self.denied("ram_insufficient")
         for text in ("", "MemAvailable: 12582912 B\n", "MemAvailable: 12582912 kB\n" * 2):
             self.mem.write_text(text)

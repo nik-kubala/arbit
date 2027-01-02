@@ -76,7 +76,8 @@ from .journal import (
 from .pilot_audit import AuditAttemptSession, PilotAuditStore, format_utc_iso, generate_attempt_id
 from . import live_policy as live
 from . import pilot_settlement
-from .pilot_micro import MicroGrant
+from .pilot_contracts import PILOT_POLICY_LEGACY, PILOT_POLICY_V2, PILOT_V2_LIMITS, PilotPageBalance
+from .pilot_micro import MicroGrant, PilotGrant, PilotTariff, check_pilot_enable_tx
 from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES,
     NON_LIVE_BOOKMAKERS,
@@ -1267,7 +1268,12 @@ class PilotGate:
         dry_run_all_matched: bool = False,
         live_bp: int | None = None,
         net_terms: dict | None = None,
+        pilot_v2: bool = False,
+        tariff: PilotTariff | None = None,
+        tariff_policy: dict | None = None,
     ) -> PilotGateDecision:
+        if pilot_v2 and (dry_run_telegram_parity or dry_run_all_matched or net_terms is not None):
+            raise ValueError("pilot_policy_mismatch")
         if dry_run_telegram_parity and not dry_run:
             raise ValueError("dry_run_telegram_parity requires dry_run=True")
         if dry_run_all_matched and not dry_run:
@@ -1315,10 +1321,10 @@ class PilotGate:
                 unverified_override_reasons=(),
             )
 
-        dry_only = dry_run and is_dry_only_pair(pair)
+        dry_only = dry_run and not pilot_v2 and is_dry_only_pair(pair)
         # Deterministic R16 storno-first ordering (dry-only pairs without verified storno still proceed in DRY-RUN)
         try:
-            if dry_run:
+            if dry_run and not pilot_v2:
                 ordered = select_leg_order(opportunity.legs, require_verified_leg1=not dry_only)
                 leg1, leg2 = (item.leg for item in ordered)
             else:
@@ -1330,7 +1336,7 @@ class PilotGate:
             if canonical_bookmaker(leg1.bookmaker) != pair[0]:
                 leg1, leg2 = leg2, leg1
 
-        if dry_run and (canonical_bookmaker(leg1.bookmaker), canonical_bookmaker(leg2.bookmaker)) != pair:
+        if dry_run and not pilot_v2 and (canonical_bookmaker(leg1.bookmaker), canonical_bookmaker(leg2.bookmaker)) != pair:
             if dry_only:
                 leg1, leg2 = leg2, leg1
             else:
@@ -1347,8 +1353,12 @@ class PilotGate:
                 blocks.append(f"leg{idx}_selection_unavailable")
             if not (lg.fixture.strip() and lg.market_id.strip() and lg.selection_id.strip() and lg.outcome.strip()):
                 blocks.append(f"leg{idx}_missing_native_ids")
+            if pilot_v2 and lg.observed_at is not None and (
+                    type(lg.observed_at) not in (int, float) or not 0 < lg.observed_at <= now):
+                blocks.append(f"leg{idx}_invalid_observed_at")
             if lg.confirmed_at is None:
-                blocks.append(f"leg{idx}_missing_confirmed_at")
+                if not pilot_v2 or lg.observed_at is None:
+                    blocks.append(f"leg{idx}_missing_confirmed_at")
             elif isinstance(lg.confirmed_at, bool) or not isinstance(lg.confirmed_at, (int, float)) or not math.isfinite(float(lg.confirmed_at)):
                 blocks.append(f"leg{idx}_invalid_confirmed_at")
             ev_start = lg.event_start_at if lg.event_start_at is not None else opportunity.event_start_at
@@ -1357,7 +1367,7 @@ class PilotGate:
                     blocks.append("invalid_event_start")
                 elif now >= float(ev_start):
                     blocks.append("event_already_started")
-                elif (float(ev_start) - now) < PILOT_PRE_KICKOFF_GUARD_SEC:
+                elif not pilot_v2 and (float(ev_start) - now) < PILOT_PRE_KICKOFF_GUARD_SEC:
                     if PILOT_KICKOFF_TOO_CLOSE_SKIP_REASON not in blocks:
                         blocks.append(PILOT_KICKOFF_TOO_CLOSE_SKIP_REASON)
             if isinstance(lg.price, float) or parse_price_fraction(lg.price) is None:
@@ -1462,7 +1472,9 @@ class PilotGate:
                 opportunity, leg1, leg2, swapped=teams_swapped, allow_cross_line_diff=True
             )
         )
-        mkt_blocks = _validate_exhaustive_two_way_market(
+        # Version 2 uses the scanner's partition (including cross-market hedges)
+        # in pilot_settlement.risks below. It never uses the diagnostic fallback.
+        mkt_blocks = () if pilot_v2 else _validate_exhaustive_two_way_market(
             opportunity,
             leg1,
             leg2,
@@ -1486,7 +1498,7 @@ class PilotGate:
         # ------------------------------------------------------------------
         # HARD-BLOCK #3: Known INCOMPATIBLE settlement (NEVER overridable in LIVE! P0-2)
         # ------------------------------------------------------------------
-        if _check_known_incompatible_settlement(opportunity, leg1, leg2, swapped=teams_swapped):
+        if not pilot_v2 and _check_known_incompatible_settlement(opportunity, leg1, leg2, swapped=teams_swapped):
             if dry_run_all_matched:
                 live_would_skip.append("settlement_incompatible")
                 warnings.append("settlement_incompatible")
@@ -1543,7 +1555,13 @@ class PilotGate:
             and identity_valid_until_ok
         )
         diagnostic_identity_override = False
-        if not identity_verified_clean and not identity_hard_blocked:
+        if pilot_v2:
+            score = opportunity.extra.get("identity_score")
+            if type(score) not in (int, float) or not 60 <= score <= 100:
+                blocks.append("identity_score_invalid")
+            if not identity_verified_clean:
+                warnings.append("identity_unverified")
+        elif not identity_verified_clean and not identity_hard_blocked:
             if id_status in _UNVERIFIED_IDENTITY_STATUSES:
                 if allow_unverified_pilot and dry_run:
                     diagnostic_identity_override = True
@@ -1590,7 +1608,9 @@ class PilotGate:
             and (ss_norm in (None, "verified", "compatible"))
         )
 
-        if not settlement_verified and "settlement_incompatible" not in blocks:
+        if pilot_v2 and not settlement_verified:
+            warnings.append("settlement_unverified")
+        elif not settlement_verified and "settlement_incompatible" not in blocks:
             if allow_unverified_pilot and dry_run:
                 override_reasons.append("settlement_unverified")
             elif dry_relaxed:
@@ -1618,7 +1638,20 @@ class PilotGate:
                 inv_sum = Fraction(1, 1) / f1 + Fraction(1, 1) / f2
                 if inv_sum > 0:
                     implied_roi_frac = (Fraction(1, 1) / inv_sum - Fraction(1, 1)) * 100
-            if net_terms is not None:
+            if pilot_v2:
+                try:
+                    if dry_run:
+                        solved = live.allocation(leg1.price, leg2.price, min(max_stake_eur, 25),
+                                                 max(live_bp or 100, 100), 24, 24)
+                    elif tariff is not None and tariff_policy is not None:
+                        solved = tariff.allocate(leg1.price, leg2.price, tariff_policy)
+                    else:
+                        blocks.append("fees_unknown")
+                        solved = None
+                except live.NetVeto as exc:
+                    blocks.append(exc.reason_code)
+                    solved = None
+            elif net_terms is not None:
                 try:
                     solved = live.net_allocation(leg1.price, leg2.price, max_stake_eur, live_bp, **net_terms)
                 except live.NetVeto as exc:
@@ -1692,6 +1725,8 @@ class PilotGate:
                 blocks.append("freshness_clock_ahead")
                 continue
             d_age = d_delta if d_delta > 0 else Decimal(0)
+            if pilot_v2:
+                continue
             if d_age > d_age_limit:
                 stale_code = (
                     "freshness_stale_high_roi"
@@ -1702,9 +1737,11 @@ class PilotGate:
             if needs_post_detect and (d_det is None or d_conf <= d_det):
                 blocks.append("freshness_reconfirmation_required")
 
-        if not dry_run:
-            plan = pilot_settlement.build_plan(opportunity, (leg1, leg2), (s1_c, s2_c))
+        if not dry_run or pilot_v2:
+            plan = pilot_settlement.build_plan(opportunity, (leg1, leg2), (s1_c, s2_c), pilot_v2=pilot_v2)
             blocks.extend(pilot_settlement.risks(plan))
+            if pilot_v2 and not blocks:
+                warnings.extend(pilot_settlement.warnings(plan))
         uniq_blocks = tuple(dict.fromkeys(blocks))
         return PilotGateDecision(
             allowed=len(uniq_blocks) == 0,
@@ -2046,7 +2083,10 @@ class PilotEngine:
         try:
             if self.store.has_unmapped_submits():
                 return ['unmapped_exposure']
-            return self.ledger_bridge.live_blockers(live.enabled(self.store.live_policy()))
+            books = live.enabled(self.store.live_policy())
+            if self.store.get_config().pilot_policy == PILOT_POLICY_V2:
+                return self.ledger_bridge.live_blockers(books, require_reconciled=False)
+            return self.ledger_bridge.live_blockers(books)
         except Exception:
             return ['ledger_unavailable']
 
@@ -2203,19 +2243,26 @@ class PilotEngine:
         now = self._now(now_ts)
         audit_cnt = self.audit_store.count_attempts()
         grant = None
+        enable_policy = None
         if (patch.get('mode') == 'live' or patch.get('live_enabled') is True) and is_pilot_env_live_allowed(self._env):
             blockers = self.ledger_blockers()
             if blockers:
                 raise PilotPreconditionError('precondition_failed', 'Ledger nie je pripravený', reasons=blockers)
             try:
-                grant = self._micro_grant()
+                enable_policy = self.store.get_config().pilot_policy
+                if enable_policy != PILOT_POLICY_V2:
+                    grant = self._micro_grant()
             except PilotConflictError as exc:
                 raise PilotPreconditionError("precondition_failed", reasons=[exc.code]) from None
         from contextlib import nullcontext
-        with (self.ledger_bridge.submission_snapshot() if grant else nullcontext()) as db:
+        check_enabled = bool(grant) or enable_policy == PILOT_POLICY_V2
+        with (self.ledger_bridge.submission_snapshot() if check_enabled else nullcontext()) as db:
             def check_finance():
                 try:
-                    self.ledger_bridge.check_enable_tx(db, self.store, grant)
+                    if enable_policy == PILOT_POLICY_V2:
+                        check_pilot_enable_tx(self.ledger_bridge, db, self.store)
+                    else:
+                        self.ledger_bridge.check_enable_tx(db, self.store, grant)
                 except Exception as exc:
                     code = exc.code if isinstance(exc, PilotConflictError) else "account_unverified"
                     raise PilotPreconditionError("precondition_failed", reasons=[code]) from None
@@ -2226,7 +2273,8 @@ class PilotEngine:
                 env=self._env,
                 recent_audit_count=audit_cnt,
                 access_check=getattr(self.session_keeper, "access_stopped", None),
-                check_finance=check_finance if grant else None,
+                check_finance=check_finance if check_enabled else None,
+                expected_pilot_policy=enable_policy,
             )
         desired, reason = compute_desired_warm(status)
         logged_in_bks = _logged_in_warm_bookmakers(status, self.session_keeper)
@@ -2366,7 +2414,8 @@ class PilotEngine:
 
     def _risk_block(self, opportunity_id, stakes, phase, grant=None):
         try:
-            exposure = self.ledger_bridge.exposure_cents(require_active=tuple(stakes))
+            exposure = self.ledger_bridge.exposure_cents(require_active=tuple(stakes),
+                **({"require_opening": False} if self.store.get_config().pilot_policy == PILOT_POLICY_V2 else {}))
             return self.store.submit_block(opportunity_id, exposure, stakes, phase=phase, grant=grant)
         except Exception as exc:
             if getattr(exc, "code", None) == "unresolved_submit":
@@ -2483,10 +2532,10 @@ class PilotEngine:
             )
 
     def _preflight_live_sessions(
-        self, now: float, pair
-    ) -> tuple[bool, PilotAnomalyCode, str | None, str, dict[str, int | None]]:
+        self, now: float, pair, *, page_proof: bool = False
+    ) -> tuple[bool, PilotAnomalyCode, str | None, str, dict[str, int | PilotPageBalance | None]]:
         """Actively run read-only ``check_session_health()`` on BOTH FortunaSK & NikeSK before Leg 1 submit."""
-        balances: dict[str, int | None] = dict.fromkeys(pair)
+        balances: dict[str, int | PilotPageBalance | None] = dict.fromkeys(pair)
         for bm in pair:
             if account_access_stopped(bm, getattr(self.session_keeper, "access_stopped", None)):
                 return (False, PilotAnomalyCode.ACCESS_DENIED_WAF, bm, "access_stop", balances)
@@ -2579,7 +2628,7 @@ class PilotEngine:
                         self._preflight_alert_sent_ts = now
                     if (recovered.bookmaker == bm and not recovered.login_active
                             and _session_verdict(recovered)[0] == PilotSessionStatus.LOGGED_IN):
-                        balances[bm] = recovered.balance_minor
+                        balances[bm] = PilotPageBalance.from_session(recovered) if page_proof else recovered.balance_minor
                         continue
                     anom = (
                         PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA
@@ -2623,7 +2672,7 @@ class PilotEngine:
                     else (fresh_health.attention_reason or fresh_health.detail or fresh_health.status.value)
                 )
                 return (False, anom, bm, session_reason_code(reason_tag), balances)
-            balances[bm] = fresh_health.balance_minor
+            balances[bm] = PilotPageBalance.from_session(fresh_health) if page_proof else fresh_health.balance_minor
         return (True, PilotAnomalyCode.NONE, None, "", balances)
 
     def _persist_dropped_session(self, bm: str, code: PilotAnomalyCode, detail: str, now: float) -> None:
@@ -2800,8 +2849,14 @@ class PilotEngine:
         # 1.5. Owner availability active-hours check at new-opportunity entry ONLY
         # (NEVER interrupts an already-started Leg 1 -> Leg 2 / storno flow).
         cfg = self.store.get_config()
+        pilot_v2 = cfg.pilot_policy == PILOT_POLICY_V2
+        if (cfg.pilot_policy not in (PILOT_POLICY_LEGACY, PILOT_POLICY_V2)
+                or opportunity.extra.get("pilot_policy", PILOT_POLICY_LEGACY) != cfg.pilot_policy):
+            return PilotAttemptResult(attempt_id="", execution_id="", mode=run_mode, allowed=False,
+                status=PilotAttemptStatus.ABORTED, execution_state=None, blocks=("pilot_policy_changed",),
+                reason="pilot_policy_changed")
         dry_24x7_bypass = (
-            is_dry_run
+            is_dry_run and not pilot_v2
             and not single_dry_when_off
             and not status_snap["master_env_live_allowed"]
             and not is_pilot_env_live_allowed(self._env)
@@ -2871,22 +2926,33 @@ class PilotEngine:
         bp = policy['min_roi_bp'] if policy else None
         eff_max_stake_eur = (live.cap(policy, [canonical_bookmaker(l.bookmaker) for l in opportunity.legs])
                              if policy else min(cfg.max_stake_eur, PILOT_HARD_MAX_STAKE_EUR))
+        if pilot_v2:
+            eff_max_stake_eur = self.store.stake_cap_eur(run_mode, tuple(l.bookmaker for l in opportunity.legs))
+            bp = max(bp or 0, PILOT_V2_LIMITS.min_roi_bp)
         def micro_veto(code):
-            self.store.force_pilot_off(code)
+            if not pilot_v2:
+                self.store.force_pilot_off(code)
             return PilotAttemptResult(attempt_id="", execution_id="", mode="LIVE", allowed=False,
                 status=PilotAttemptStatus.ABORTED, execution_state=None, blocks=(code,), reason=code)
 
-        grant_error = None
+        grant_error = grant = tariff = None
         try:
-            grant = self._micro_grant() if policy else None
+            if policy and pilot_v2:
+                ordered = plan_live_legs(opportunity.legs, now_ts=now)
+                tariff = PilotTariff.read(self._exec_client, tuple(l.bookmaker for l in ordered), opportunity.market)
+            elif policy:
+                grant = self._micro_grant()
+        except (ValueError, TypeError):
+            return micro_veto("invalid_live_pair")
         except PilotConflictError as exc:
             # Preserve independent identity and partition refusals for diagnostics.
             grant, grant_error = None, exc.code
-            self.store.force_pilot_off(grant_error)
+            if not pilot_v2:
+                self.store.force_pilot_off(grant_error)
         if grant:
             eff_max_stake_eur = min(2, eff_max_stake_eur)
         eff_dry_only = (
-            is_dry_run
+            is_dry_run and not pilot_v2
             and not is_pilot_env_live_allowed(self._env)
             and not status_snap["master_env_live_allowed"]
             and not cfg.live_enabled
@@ -2897,7 +2963,8 @@ class PilotEngine:
             opportunity,
             allow_unverified_pilot=cfg.allow_unverified_pilot,
             max_stake_eur=eff_max_stake_eur,
-            dry_run=is_dry_run and not status_snap["master_env_live_allowed"],
+            dry_run=is_dry_run and (pilot_v2 or not status_snap["master_env_live_allowed"]),
+            pilot_v2=pilot_v2, tariff=tariff, tariff_policy=policy,
             dry_run_telegram_parity=dry_run_telegram_parity,
             dry_run_all_matched=dry_run_all_matched,
             live_bp=bp,
@@ -2949,7 +3016,7 @@ class PilotEngine:
                 execution_state=None, allowed=False, blocks=("access_stop",), reason="access_stop",
             )
         first, second = self.adapters.get(book1), self.adapters.get(book2)
-        dry_only_pair = is_dry_run and is_dry_only_pair(pair)
+        dry_only_pair = is_dry_run and not pilot_v2 and is_dry_only_pair(pair)
         if first is None or second is None or (dry_only_pair and not (
             is_dry_run and isinstance(first, UnixSocketBookmakerAdapter)
             and isinstance(second, UnixSocketBookmakerAdapter) and first.exec_client is second.exec_client
@@ -2971,28 +3038,35 @@ class PilotEngine:
         pilot_plan = None
         # LIVE admission below requires this exact socket transport for both legs.
         press_clock = PressClock(self._now) if not is_dry_run and self._exec_client is not None else None
-        if not is_dry_run:
+        if not is_dry_run or pilot_v2:
             pilot_plan = pilot_settlement.build_plan(
-                opportunity, (leg1_in, leg2_in), (gate.leg1_stake_cents, gate.leg2_stake_cents))
+                opportunity, (leg1_in, leg2_in), (gate.leg1_stake_cents, gate.leg2_stake_cents), pilot_v2=pilot_v2)
             refusals = pilot_settlement.risks(pilot_plan)
-            if not self._broker_bound(first, second):
+            if not is_dry_run and not self._broker_bound(first, second):
                 refusals += ("financial_broker_required",)
             if grant and grant.plan != pilot_plan:
                 return micro_veto("approval_mismatch")
             if refusals:
                 if grant:
                     self.store.force_pilot_off("admission_refused")
-                return PilotAttemptResult(attempt_id="", execution_id="", mode="LIVE",
+                return PilotAttemptResult(attempt_id="", execution_id="", mode=run_mode,
                                           status=PilotAttemptStatus.ABORTED, execution_state=None,
                                           allowed=False, blocks=refusals, reason=",".join(refusals))
 
+        if pilot_v2 and not is_dry_run:
+            try:
+                grant = PilotGrant.authorize(mode=run_mode, attempt_id=generate_attempt_id(now),
+                    opportunity_id=opportunity.opportunity_id, plan=pilot_plan, tariff=tariff, policy=policy, now=now)
+            except PilotConflictError as exc:
+                return micro_veto(exc.code)
         # 3. Live preflight session health & known balance pre-check before reserving slot
         if grant and not self.check_session_before_live:
             return micro_veto("availability_unknown")
         if not is_dry_run and self.check_session_before_live:
             self._preflight_alert_sent_ts = None
             try:
-                ok_sess, sess_anom, sess_bm, sess_msg, live_balances = self._preflight_live_sessions(now, pair)
+                ok_sess, sess_anom, sess_bm, sess_msg, live_balances = self._preflight_live_sessions(
+                    now, pair, **({"page_proof": True} if pilot_v2 else {}))
             except PilotDeferError as exc:
                 if grant:
                     return micro_veto(exc.code)
@@ -3043,7 +3117,11 @@ class PilotEngine:
             bal_l1 = live_balances.get(book1)
             bal_l2 = live_balances.get(book2)
             balances = (bal_l1, bal_l2)
-            if grant and any(type(v) is not int or v < 100 for v in balances):
+            if pilot_v2:
+                if any(type(v) is not PilotPageBalance for v in balances):
+                    return micro_veto("availability_unknown")
+                bal_l1, bal_l2 = (v.balance_minor for v in balances)
+            elif grant and any(type(v) is not int or v < 100 for v in balances):
                 return micro_veto("availability_unknown")
             bal_blocks: list[str] = []
             bal_msgs: list[str] = []
@@ -3108,6 +3186,7 @@ class PilotEngine:
                 audit_dir=planned_audit_dir,
                 require_mode_armed=True,
                 enforce_active_hours=not dry_24x7_bypass,
+                expected_pilot_policy=cfg.pilot_policy,
                 pair=pair,
                 decision=(opportunity.opportunity_id, opportunity.extra.get('active_since'), [
                     dict(bookmaker=l.bookmaker, expected_odds=str(l.price), planned_cents=cents,
@@ -3128,7 +3207,7 @@ class PilotEngine:
             else:
                 self.store.reserve_attempt(**admission)
         except (PilotConflictError, PilotPreconditionError) as exc:
-            if grant:
+            if grant and not pilot_v2:
                 self.store.force_pilot_off("reservation_refused")
             if exc.code == PILOT_ACTIVE_HOURS_SKIP_REASON:
                 _record_outside_hours_skip(run_mode, exc.detail or exc.code)
@@ -3153,7 +3232,7 @@ class PilotEngine:
             audit = self.audit_store.start_attempt(
                 attempt_id=attempt_id, started_at=now, dry_run=is_dry_run,
                 **({"pair": pair} if pair != PILOT_BOOKMAKERS and self._exec_client is not None else {}),
-                **({"pilot_plan": pilot_plan} if not is_dry_run and self._exec_client is not None else {}),
+                **({"pilot_plan": pilot_plan} if pilot_plan is not None and self._exec_client is not None else {}),
             )
             if getattr(audit, 'proxy_revision', None):
                 try:
@@ -3644,7 +3723,7 @@ class PilotEngine:
                 daily_ticket_limit=None,  # PilotStore enforces DST-safe 3/day cap atomically
                 daily_turnover_cap_cents=0,
                 per_arb_cap_cents=max_stake_cents,
-                per_leg_cap_cents=max_stake_cents,
+                per_leg_cap_cents=min(PILOT_V2_LIMITS.leg_cents, max_stake_cents) if pilot_v2 else max_stake_cents,
                 active_hours_start=None,
                 active_hours_end=None,
                 spacing_sec=0,
@@ -3732,8 +3811,8 @@ class PilotEngine:
                 policy=exec_policy,
                 now_ts=clock_now,
                 pilot_stakes_cents=(planned_s1, planned_s2),
-                pilot_min_roi_bp=bp,
-                event=ev_meta if is_dry_run else dict(asdict(ev_meta), pilot_plan=pilot_plan,
+                pilot_min_roi_bp=None if is_dry_run else bp,
+                event=ev_meta if is_dry_run and not pilot_v2 else dict(asdict(ev_meta), pilot_plan=pilot_plan,
                     **({"net_terms": grant.terms, "reservation_binding": grant.binding} if grant else {}),
                     **({"receipt_schema": "provider_receipt/v1"} if press_clock else {})),
                 detected_at=opportunity.detected_at,
@@ -4053,7 +4132,7 @@ class PilotEngine:
                         self.journal.submit_plan(execution_id, saved)
                         unchanged = (saved["event"]["pilot_plan"] == pilot_plan
                                      == pilot_settlement.build_plan(opportunity, (leg1_in, leg2_in),
-                                                                    (planned_s1, planned_s2)))
+                                                                    (planned_s1, planned_s2), pilot_v2=pilot_v2))
                         if grant:
                             unchanged &= (saved["event"]["net_terms"] == grant.terms
                                           and saved["event"]["reservation_binding"] == grant.binding
@@ -4072,7 +4151,9 @@ class PilotEngine:
                             break
                 if policy and (self.store.live_policy() != policy or snapshot.allow_unverified_pilot):
                     reasons.append('live_policy_changed')
-                if not policy and snapshot.max_stake_eur < eff_max_stake_eur:
+                if snapshot.pilot_policy != cfg.pilot_policy:
+                    reasons.append("pilot_policy_changed")
+                if not policy and not pilot_v2 and snapshot.max_stake_eur < eff_max_stake_eur:
                     reasons.append("stake_limit_reduced")
                 if (
                     gate.unverified_pilot_override
@@ -4278,7 +4359,21 @@ class PilotEngine:
             # Barrier check 4: Re-verify combined odds within the active pair cap.
             l1_cap_eur = (prep1.max_stake_cents // 100) if prep1.max_stake_cents is not None else None
             l2_cap_eur = (prep2.max_stake_cents // 100) if prep2.max_stake_cents is not None else None
-            if grant:
+            if pilot_v2:
+                # The grant binds the allocation. Re-solving after preparation could authorize a
+                # different stake from the one visible in a betslip.
+                solved_barrier = w_after_barrier = None
+                if (all(cap is None or cap * 100 >= amount for cap, amount in (
+                        (l1_cap_eur, planned_s1), (l2_cap_eur, planned_s2)))
+                        and parse_price_fraction(eff_l1_odds) == parse_price_fraction(leg1_in.price)
+                        and parse_price_fraction(eff_l2_odds) == parse_price_fraction(leg2_in.price)):
+                    try:
+                        w_after_barrier = (grant.check_net(eff_l1_odds, eff_l2_odds).net_cents if grant else
+                                           worst_net_cents(planned_s1, eff_l1_odds, planned_s2, eff_l2_odds))
+                        solved_barrier = (planned_s1, planned_s2, w_after_barrier, gate.actual_roi_pct)
+                    except live.NetVeto:
+                        pass
+            elif grant:
                 try:
                     solved_barrier = live.net_allocation(eff_l1_odds, eff_l2_odds, eff_max_stake_eur, bp,
                                                          l1_cap_eur, l2_cap_eur, **grant.terms)
@@ -4294,7 +4389,7 @@ class PilotEngine:
                 w_after_barrier = worst_net_cents(planned_s1, eff_l1_odds, planned_s2, eff_l2_odds)
             dry_rehearsal_barrier = False
             barrier_odds_ok = solved_barrier is not None and w_after_barrier is not None and w_after_barrier > 0
-            if policy:
+            if policy or pilot_v2:
                 barrier_odds_ok = barrier_odds_ok and live.eligible(w_after_barrier, planned_s1 + planned_s2, bp)
             if (
                 not barrier_odds_ok
@@ -4393,7 +4488,7 @@ class PilotEngine:
                     final_status = PilotAttemptStatus.ABORTED
                     final_reason = "access_stop"
                     sm.abort(next_cmd("abort_dry_access_stop"), clock_now, reason=final_reason)
-                elif dry_only_pair:
+                elif dry_only_pair or pilot_v2:
                     # No submit RPC (even simulated) on either side of any dry-only rehearsal.
                     leg1_outcome_label = leg2_outcome_label = PilotSubmitStatus.DRY_RUN_STOPPED.value
                     final_status = PilotAttemptStatus.DRY_RUN_COMPLETE
@@ -4510,7 +4605,7 @@ class PilotEngine:
                 # retry/double-submit anything.
                 cleanup_attempted, cleanup_verified, cleanup_reason = _clear_both_betslips_and_park(park=True)
                 if final_status == PilotAttemptStatus.DRY_RUN_COMPLETE:
-                    if (dry_only_pair or cleanup_attempted) and not cleanup_verified:
+                    if (dry_only_pair or pilot_v2 or cleanup_attempted) and not cleanup_verified:
                         final_status = PilotAttemptStatus.ABORTED
                         final_reason = f"dry_run_cleanup_incomplete:{cleanup_reason or 'unverified'}"
                         audit.record_step(
@@ -4557,17 +4652,18 @@ class PilotEngine:
             env_live_now = is_pilot_env_live_allowed(self._env)
             cfg_now = self.store.get_config()
             pre_abort_reasons = _policy_blocks(cfg_now)
-            price_until = min(float(l.confirmed_at) + (15 if gate.actual_roi_pct >= 10 else 30)
+            price_until = None if pilot_v2 else min(float(l.confirmed_at) + (15 if gate.actual_roi_pct >= 10 else 30)
                               for l in opportunity.legs)
             first_deadline = second_deadline = None
             if press_clock:
                 try:
-                    reserve = storno_reserve()
+                    reserve = storno_reserve(pilot_v2=pilot_v2)
                     window_s = receipt_window_seconds(book1)
                     bounds = dict(plan_at=leg1_in.ticket_storno_deadline_at,
                                   preparation_at=prep1.ticket_storno_deadline_at,
                                   start1_at=ev_start_l1, start2_at=ev_start_l2,
-                                  publication_at=opportunity.extra.get("actionable_until"),
+                                  publication_at=None if pilot_v2 else opportunity.extra.get("actionable_until"),
+                                  pilot_v2=pilot_v2, other_at=(grant.expires_at,) if pilot_v2 else (),
                                   price_at=price_until, identity_at=opportunity.identity_valid_until)
                     first_deadline = PressDeadline.first(**bounds, journal_max_at=clock_now)
                     if window_s <= reserve:
@@ -4639,6 +4735,11 @@ class PilotEngine:
                     audit_dir=str(audit.attempt_dir),
                 )
 
+            def current_balances():
+                # Both preparations are reread, including the refreshed second leg after acceptance.
+                # Never place the raw page observations in a journal or audit payload.
+                return (prep1.page_balance, prep2.page_balance) if pilot_v2 else balances
+
             def claim(phase, intent, amount):
                 args = (attempt_id, opportunity.opportunity_id, phase, intent, amount, clock_now)
                 if not grant:
@@ -4646,7 +4747,7 @@ class PilotEngine:
                 grant.current(self._exec_client)
                 with self.ledger_bridge.submission_snapshot() as db:
                     self.store.claim_submit(*args, grant=grant, check_finance=lambda:
-                        self.ledger_bridge.check_micro_tx(db, self.store, grant, balances, policy, phase))
+                        grant.check_tx(self.ledger_bridge, db, self.store, current_balances(), policy, phase))
                     claimed_phases.add(phase)
 
             def within_exposure(stakes, lease):
@@ -4655,7 +4756,7 @@ class PilotEngine:
                     db = (lease if lease is not None else preflight).enter_context(self.ledger_bridge.submission_snapshot())
                     if grant:
                         with self.store._sync_transaction(guard=True):
-                            self.ledger_bridge.check_micro_tx(db, self.store, grant, balances, policy,
+                            grant.check_tx(self.ledger_bridge, db, self.store, current_balances(), policy,
                                 "LEG1" if book1 in stakes else "LEG2", claimed=lease is not None)
                     if self.ledger_blockers():
                         return False
@@ -4668,7 +4769,8 @@ class PilotEngine:
                     prior = self.store.positions(attempt_id, tickets)
                     if live.risk_reason(live.match_record(opportunity), prior):
                         return False
-                    exposure = self.ledger_bridge.exposure_cents(require_active=tuple(stakes))
+                    exposure = self.ledger_bridge.exposure_cents(require_active=tuple(stakes),
+                        **({"require_opening": False} if pilot_v2 else {}))
                     return not self.store.exposure_block(exposure, stakes, grant=grant)
 
             def positions():
@@ -5372,6 +5474,7 @@ class PilotEngine:
                         elif (prep2.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN, PrepareStatus.CAPPED)
                               or prep2.bookmaker != book2 or prep2.observed_at < leg1_acc_at
                               or prep2.live_odds is None or prep2.live_odds < floor2
+                              or (pilot_v2 and parse_price_fraction(prep2.live_odds) != parse_price_fraction(leg2_in.price))
                               or (prep2.max_stake_cents is not None and prep2.max_stake_cents < req_s2)):
                             leg2_outcome_label = prep2.status.value
                             sm.fail_leg2_prepare(
@@ -5708,7 +5811,7 @@ class PilotEngine:
                                                     and within_exposure({book2: s2_sub}, lease)
                                                     and press_current(second_deadline, book2, "LEG2", s2_sub)
                                                     and live.fresh_hedge(leg1_acc_at, fresh_q2.confirmed_at,
-                                                                         (at := self._now()), ev_start_l2)
+                                                                         (at := self._now()), ev_start_l2, pilot_v2=pilot_v2)
                                                     and bool(_remaining_storno_sec(book1,leg1_acc_at,at,
                                                         event_start_at=ev_start_l1, ticket_deadline_at=leg1_ticket_deadline_at,
                                                         storno_activated=leg1_storno_activated))

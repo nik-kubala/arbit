@@ -22,7 +22,7 @@ from .journal import ExecutionJournal, JournalIntegrityError
 from .pilot_contracts import (PILOT_POLICY_LEGACY, PILOT_POLICY_V2, PILOT_V2_LIMITS, PilotAttemptStatus,
                               PilotConflictError, PilotPageBalance, PilotPreconditionError, PilotPrepareResult,
                               PilotUnavailableError, PilotValidationError)
-from .pilot_engine import PilotEngine
+from .pilot_exec_bridge import UnixSocketExecAuditStore
 from .pilot_ledger import (PilotArbComplete, PilotLedgerBridge, PilotLedgerError, PilotLegFill,
                            PilotStornoConfirmed, PilotUncertainRecord)
 from .pilot_micro import MicroGrant, PilotGrant, PilotTariff, check_pilot_enable_tx
@@ -49,19 +49,6 @@ def plan_v2(stakes=(1200, 1100), prices=("21/10", "23/10"), **changes):
                              settlement_completed="verified", settlement_status="compatible", legs=legs), **changes}
 
 
-_legacy_risks = pilot_settlement.risks
-
-
-def judged(plan, **kwargs):
-    """Stand-in until pilot_settlement itself judges pilot_plan/v2; anything but the lab plan is refused."""
-    if "schema" not in plan:
-        return _legacy_risks(plan, **kwargs)
-    lab = plan_v2([leg["stake_cents"] for leg in plan["legs"]], [leg["price"] for leg in plan["legs"]])
-    for leg, own in zip(lab["legs"], plan["legs"]):
-        leg["event_start_at"] = own["event_start_at"]
-    return () if plan == dict(lab, identity_valid_until=plan["identity_valid_until"]) else ("schema_invalid",)
-
-
 def evidence(now=T0, **changes):
     return {**dict(schema="pilot_costs/v2", revision="a" * 40, pair=list(PAIR), market_id=MARKET,
                    outcomes=["leg1", "leg2"], costs=[[0] * 24, [0] * 24], source="lab-review",
@@ -80,8 +67,6 @@ class Lab(unittest.TestCase):
         self.bridge = PilotLedgerBridge(self.ledger)
         self.journal = self.enterContext(ExecutionJournal(self.root / "journal.db"))
         self.enterContext(reviewed(self.plan()))
-        if not hasattr(pilot_settlement, "is_v2"):
-            self.enterContext(patch.object(pilot_settlement, "risks", judged))
         self.store.update_config({"pilot_policy": PILOT_POLICY_V2})
 
     def open(self):
@@ -164,7 +149,7 @@ class Lab(unittest.TestCase):
         self.store.finalize_attempt(grant.attempt_id, **{**args, **changes})
 
     def hedge(self, aid, stakes=(200, 200)):
-        grant = self.grant(aid, stakes, ("2.10", "21/10"))
+        grant = self.grant(aid, stakes, ("21/10", "21/10"))
         self.reserve(grant)
         self.claim(grant, "LEG1")
         first = self.accept(grant, 1)
@@ -220,9 +205,9 @@ class Limits(Lab):
 
     def test_roi_floor_is_net_and_exact(self):
         # 1000+1000 at 2.02 yields exactly 1 %. One more cent of cost falls below it.
-        self.assertEqual(self.grant(stakes=(1000, 1000), prices=("2.02", "2.02")).costs, (0, 0))
+        self.assertEqual(self.grant(stakes=(1000, 1000), prices=("101/50", "101/50")).costs, (0, 0))
         costs = [[0] * 24, [0] * 9 + [1] + [0] * 14]
-        self.refuse("net_roi_below_floor", self.grant, stakes=(1000, 1000), prices=("2.02", "2.02"),
+        self.refuse("net_roi_below_floor", self.grant, stakes=(1000, 1000), prices=("101/50", "101/50"),
                     tariff=PilotTariff.from_wire(evidence(costs=costs)))
 
 
@@ -259,9 +244,9 @@ class Evidence(Lab):
         self.refuse("fees_unknown", self.grant, tariff=evidence())
         self.refuse("missing_opportunity_id", self.grant, opportunity_id=" ")
         for price in (2.1, Decimal("2.1"), None, "", "0", "2,10", "1/0", "+2", " 2.1", "2.1\n", "1e1", "nan"):
-            self.refuse("schema_invalid", self.grant, prices=(price, "2.30"))
-        for price in ("1", "1/2", "99/100"):
-            self.refuse("schema_invalid", self.grant, prices=(price, "2.30"))
+            self.refuse("schema_invalid", self.grant, prices=(price, "23/10"))
+        for price in ("1", "1/2", "99/100", "2.10", "210/100"):
+            self.refuse("schema_invalid", self.grant, prices=(price, "23/10"))
         self.refuse("approval_expired", self.grant, tariff=PilotTariff.from_wire(evidence(T0 + 50)))
         self.refuse("schema_invalid", self.grant, plan=None)
         for change in (lambda p: p.update(market_id="h2h"), lambda p: p["legs"].reverse(),
@@ -275,11 +260,26 @@ class Evidence(Lab):
             with self.subTest(line=change.__code__.co_firstlineno), self.assertRaises(PilotConflictError):
                 self.grant(plan=plan)
 
+    def test_broker_must_attest_to_the_selected_version(self):
+        client = Mock()
+        audit = UnixSocketExecAuditStore(client)
+        for plan, expected, other in ((self.plan(), "pilot_authorization/v2", "financial_approval/v1"),
+                                      (lab_plan(_make_opp().legs), "financial_approval/v1", "pilot_authorization/v2")):
+            for wrong in (other, None):
+                client.call.return_value = dict(ok=True, attempt_id=A, dry_run=False, preflight=wrong)
+                with self.assertRaises(PilotUnavailableError):
+                    audit.start_attempt(attempt_id=A, dry_run=False, pair=PAIR, pilot_plan=plan)
+            client.call.return_value = dict(ok=True, attempt_id=A, dry_run=False, preflight=expected)
+            self.assertEqual(audit.start_attempt(attempt_id=A, dry_run=False, pair=PAIR, pilot_plan=plan).attempt_id, A)
+
     def test_kickoff_and_identity_end_the_authorization(self):
         for change in (lambda p: p.update(identity_valid_until=T0 + 30),
                        lambda p: p["legs"][1].update(event_start_at=T0 + 30)):
             plan = self.plan()
             change(plan)
+            if plan["legs"][1]["event_start_at"] == T0 + 30:
+                self.refuse("settlement_unverified", self.grant, plan=plan)
+                plan["legs"][0]["event_start_at"] = T0 + 45
             self.assertEqual(self.grant(plan=plan).expires_at, T0 + 30)
             self.refuse("approval_expired", self.grant, plan=plan, now=T0 + 30)
 
@@ -483,7 +483,7 @@ class Attempts(Lab):
 
     def test_rejected_attempts_do_not_use_the_daily_tickets(self):
         for i in range(4):
-            grant = self.grant(f"refused{i}", (200, 200), ("2.10", "21/10"))
+            grant = self.grant(f"refused{i}", (200, 200), ("21/10", "21/10"))
             self.reserve(grant)
             self.claim(grant, "LEG1")
             self.store.resolve_submit(grant.attempt_id, "LEG1", "REJECTED")
@@ -492,7 +492,7 @@ class Attempts(Lab):
         self.assertTrue(self.store.get_config().live_enabled)
         self.assertEqual(self.store.build_status()["pilot_tickets_today"], {})
         # The same opportunity can still never be submitted twice.
-        again = self.grant("refused9", (200, 200), ("2.10", "21/10"), opportunity_id="opp-refused0")
+        again = self.grant("refused9", (200, 200), ("21/10", "21/10"), opportunity_id="opp-refused0")
         admission = self.admission(again)
         admission["decision"] = ("opp-refused0", *admission["decision"][1:])
         self.refuse("duplicate_submit", again.reserve, self.bridge, self.store, self.pages(), admission, self.journal)
@@ -701,37 +701,67 @@ class Recovery(Lab):
         self.assertEqual(self.store.pending_submits()[0]["binding"], grant.binding)
 
 
-class EngineGrant(PilotGrant):
-    """Present a v2 grant to the engine and broker that still speak the legacy plan and integer balances.
-
-    Only the transport is adapted. Reservation, claims, books and recovery are the real v2 paths.
-    """
-    lab = None
-
-    @property
-    def plan(self):
-        return self.lab.plan
-
-    def current(self, client):
-        pass
-
-    def _pages(self, balances):
-        return tuple(PilotPageBalance(b, c, self.lab.now) for b, c in zip(self.pair, balances))
-
-    def reserve(self, bridge, store, balances, admission, journal):
-        return super().reserve(bridge, store, self._pages(balances), admission, journal)
-
-    def check_tx(self, bridge, db, store, balances, policy, phase, *, claimed=False):
-        return super().check_tx(bridge, db, store, self._pages(balances), policy, phase, claimed=claimed)
-
-
 class DispatchRecovery(unittest.TestCase):
     """Death after the last receipt, above the one-shot 1 + 1 EUR."""
 
-    def crash(self, fault):
+    def lab(self):
         lab = tests_broker_financial.BrokerFinancial()
         self.addCleanup(lab.doCleanups)
         lab.setUp()
+        return lab
+
+    def test_collection_stop_drains_only_the_accepted_attempt(self):
+        for after in ("start_attempt", "prepare_parallel", "submit_leg"):
+            with self.subTest(after=after), _fixture_statuses():
+                lab = self.lab()
+                original = broker.ExecBrokerHandler.handle
+                stopped, denied = [], []
+
+                def handle(h, req):
+                    out = original(h, req)
+                    if req["op"] == after and out.get("ok") and not stopped:
+                        stopped.append(h)
+                        lab.clear = False
+                        lab.mem = 7 * 1024**2
+                        h._stopping = lambda: True
+                        h.drain_active()
+                        for foreign in (dict(op="start_attempt", attempt_id=A),
+                                        dict(op="prepare_parallel", attempt_id="foreign"),
+                                        dict(op="pilot_costs", pair=list(PAIR), market_id="foreign")):
+                            denied.append(original(h, foreign).get("error"))
+                        with patch.object(h, "_emergency", return_value=True):
+                            denied.append(original(h, dict(op="finish_attempt", attempt_id=A)).get("error"))
+                    return out
+
+                with patch.object(broker.ExecBrokerHandler, "handle", handle):
+                    result, journal, _ = lab._socket_attempt(arm_with_engine=True, pilot_costs=evidence(ENGINE_T0))
+                self.assertEqual(len(stopped), 1)
+                self.assertEqual(denied, ["guard_stopped"] * 4)
+                self.assertEqual(result.status, PilotAttemptStatus.HEDGED, result.status)
+                self.assertEqual(lab.presses, list(PAIR))
+                self.assertIsNone(stopped[0]._active_attempt_id)
+                self.assertFalse(lab.store.pending_submits())
+                journal.verify_execution_integrity(result.execution_id)
+
+    def test_dry_without_live_authority_or_costs_prepares_both_but_never_presses(self):
+        lab = self.lab()
+        result, _, adapters = lab._socket_attempt(pilot_costs={}, rehearsal=True, prices=("1.06", "25.44"))
+        self.assertEqual(result.status, PilotAttemptStatus.DRY_RUN_COMPLETE, result)
+        self.assertEqual([adapters[b].prepare_calls[0]["stake_eur"] for b in PAIR], [24, 1])
+        self.assertFalse(lab.presses)
+        self.assertFalse(lab.store.pending_submits())
+        self.assertIsNone(lab.store.pilot_reservation(A))
+
+    def test_broker_rejects_an_oversized_or_relabelled_dry_plan(self):
+        lab = self.lab()
+        handler = lab.handler()
+        for plan in (plan_v2((2400, 200)), plan_v2((100, 2500)), plan_v2(identity_score=59)):
+            reply = handler.handle(dict(op="start_attempt", attempt_id=A, dry_run=True, pilot_plan=plan))
+            self.assertFalse(reply["ok"])
+            self.assertIsNone(handler._active_attempt_id)
+
+    def crash(self, fault):
+        lab = self.lab()
         class Cut(BaseException):
             pass
 
@@ -741,43 +771,13 @@ class DispatchRecovery(unittest.TestCase):
             for book in PAIR:
                 policy["books"][book]["max_eur"] = 10
             lab.store.set_live_policy(policy)
-            lab.store.update_config({"pilot_policy": PILOT_POLICY_V2})
 
-        def grant(engine):
-            market = lab.plan["market_id"]
-            tariff = PilotTariff.from_wire(evidence(ENGINE_T0, market_id=market, expires_at=ENGINE_T0 + 60))
-            policy = lab.store.live_policy()
-            prices = ("2.10", "2.15")
-            self.stakes = tariff.allocate(*prices, policy)[:2]
-            lab.plan = deepcopy(lab.plan)
-            for leg, cents in zip(lab.plan["legs"], self.stakes):
-                leg["stake_cents"] = cents
-            plan = plan_v2(self.stakes, prices, market_id=market)
-            for leg, own in zip(plan["legs"], lab.plan["legs"]):
-                leg.update({k: own[k] for k in ("bookmaker", "fixture", "market_id", "selection_id", "outcome")},
-                           event_start_at=ENGINE_T0 + 86400)
-            EngineGrant.lab = lab
-            return EngineGrant(PilotGrant.authorize(
-                mode="LIVE", attempt_id=A, opportunity_id=self.opportunity, plan=plan, tariff=tariff,
-                policy=policy, now=lab.now).raw)
-
-        execute = PilotEngine.execute_opportunity
-        def remember(engine, opportunity, **kwargs):
-            self.opportunity = opportunity.opportunity_id
-            return execute(engine, opportunity, **kwargs)
-
-        self.opportunity = "arming"
-        with _fixture_statuses(), patch.object(pilot_settlement, "risks",
-                side_effect=lambda plan, **kw: () if "schema" in plan else _legacy_risks(plan, **kw)), \
-                patch.multiple(PilotEngine, _micro_grant=grant, execute_opportunity=remember), \
-                patch.multiple(PilotLedgerBridge,
-                    check_enable_tx=lambda bridge, db, store, _: bridge.check_pilot_enable_tx(db, store),
-                    check_micro_tx=lambda bridge, db, store, g, *args, **kw: g.check_tx(bridge, db, store, *args, **kw)), \
-                patch.object(broker.ExecBrokerHandler, "_financial_check", return_value=None), \
-                patch.object(pilot_engine, "min", lambda *a, **k: max(a) if a[0] == 2 else min(*a, **k), create=True):
+        with _fixture_statuses():
             with self.assertRaises(Cut):
-                result = lab._socket_attempt(fault, instrument=prepare, arm_with_engine=True)
+                result = lab._socket_attempt(fault, instrument=prepare, arm_with_engine=True,
+                                             pilot_costs=evidence(ENGINE_T0))
                 self.fail(result[0])
+            self.stakes = PilotGrant.load(lab.source.pilot_path, A, lab.now).stakes_cents
             lab.engine.recover_on_startup()
         return lab
 

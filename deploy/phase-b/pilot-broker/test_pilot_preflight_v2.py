@@ -78,7 +78,7 @@ class PilotV2(unittest.TestCase):
         self.request = dict(op="start_attempt", attempt_id=A, dry_run=False, pair=PAIR, pilot_plan=deepcopy(self.plan))
         self.risks, self.load_error, self.claim = (), None, True
         self.claims = []
-        self.guard, self.master, self.psi = True, True, Decimal("10")
+        self.guard, self.psi, self.ram = True, Decimal("10"), 9437184
         self.revision, self.mode, self.changed_at = "r1", "proxy", 0
         self.row = evidence()
         self.grant_row = evidence()
@@ -93,8 +93,7 @@ class PilotV2(unittest.TestCase):
             risks=lambda p, **k: self.risks))
         self.enterContext(patch.multiple(
             fp, PILOT_COSTS_FILE=self.root / "pilot-costs.json", OWNER_UID=os.getuid(),
-            _guard_clear=lambda: self.guard, _master_clear=lambda: self.master,
-            _metrics=lambda: (0, self.psi)))
+            _guard_clear=lambda: self.guard, _metrics=lambda: (self.ram, self.psi)))
         self.enterContext(patch.object(broker, "storno_reserve", lambda pilot_v2=False: 5 if pilot_v2 else 1 / 0))
         self.enterContext(patch("time.time", lambda: self.now))
 
@@ -161,6 +160,29 @@ class PilotV2(unittest.TestCase):
             self.assertTrue(h.handle(dict(op="finish_attempt", attempt_id=attempt))["ok"])
             self.assertIsNone(h._financial)
 
+    def test_pilot_master_is_the_local_deployment_switch_without_a_micro_mandate(self):
+        h = self.handler(PHASE_B_REQUIRE_HW_SENTINEL="0")
+        self.assertTrue(h.handle({"op": "health"})["exec_broker_live_allowed"])
+        self.assertTrue(h.handle(self.request)["ok"])
+        for change in ({"PHASE_B_KILL_SWITCH": "1"}, {"PHASE_B_KILL_SWITCH": "unknown"},
+                       {"PHASE_B_EXECUTION_MODE": "dry-run"}, {"PHASE_B_LIVE_EXECUTION": " 1 "},
+                       {"PHASE_B_MIN_MEM_AVAILABLE_GIB": "8"}, {"PHASE_B_MIN_MEM_AVAILABLE_GIB": "10"}):
+            with self.subTest(change=change):
+                disabled = self.handler(**change)
+                self.assertFalse(disabled.handle({"op": "health"})["exec_broker_live_allowed"])
+                self.assertFalse(disabled.handle(self.request)["ok"])
+        h._env["PHASE_B_KILL_SWITCH"] = "1"
+        self.assertIsNotNone(h._financial_check())
+
+    def test_exact_pilot_admission_boundary_without_host_defaults(self):
+        self.psi = Decimal("34.999")
+        self.started()
+        self.ram -= 1
+        self.assertEqual(self.handler().handle(self.request)["error"], "ram_insufficient")
+        self.ram += 1
+        self.psi = Decimal("35")
+        self.assertEqual(self.handler().handle(self.request)["error"], "metrics_unavailable")
+
     def test_switches_and_missing_store_keep_live_closed(self):
         self.assertEqual(self.handler(PHASE_B_LIVE_EXECUTION="0").handle(self.request)["error"],
                          "live_locked_by_exec_broker_env")
@@ -187,7 +209,7 @@ class PilotV2(unittest.TestCase):
                 ("account_route_missing", dict(revision="r2")),
                 ("metrics_unavailable", dict(psi=Decimal(35))),
                 ("metrics_unavailable", dict(psi=None)),
-                ("master_not_armed", dict(master=False)),
+                ("ram_insufficient", dict(ram=9437183)),
                 ("approval_invalid", dict(guard=False))):
             with self.subTest(change=change), patch.multiple(self, **change):
                 h = self.handler()
@@ -217,9 +239,9 @@ class PilotV2(unittest.TestCase):
     def test_stop_during_a_check_or_start_is_never_missed(self):
         def lose_guard():
             self.guard = False
-            return True
+            return self.ram, self.psi
         h = self.started()
-        with patch.object(fp, "_master_clear", lose_guard):
+        with patch.object(fp, "_metrics", lose_guard):
             self.assertEqual(h._financial_check(), "approval_invalid")
         self.guard = True
         h = self.handler()
@@ -262,9 +284,9 @@ class PilotV2(unittest.TestCase):
 
     def test_refusal_is_permanent_for_the_attempt(self):
         h = self.started()
-        self.master = False
+        h._env["PHASE_B_KILL_SWITCH"] = "1"
         self.assertEqual(h._financial_check(), "master_not_armed")
-        self.master = True
+        h._env["PHASE_B_KILL_SWITCH"] = "0"
         self.assertEqual(h._financial_check(), "approval_invalid")
 
     def test_preparation_binds_native_ids_amount_price_and_route(self):
@@ -329,7 +351,9 @@ class PilotV2(unittest.TestCase):
             if trace.authorize():
                 if fault == "halt":
                     h._halted = True
-                elif fault in ("master", "guard", "claim"):
+                elif fault == "master":
+                    h._env["PHASE_B_KILL_SWITCH"] = "1"
+                elif fault in ("guard", "claim"):
                     setattr(self, fault, False)
                 elif fault == "expired":
                     self.now = 200.
@@ -378,7 +402,7 @@ class PilotV2(unittest.TestCase):
                 if index and fault == "other_odds":
                     continue
                 with self.subTest(leg=index + 1, fault=fault), patch.multiple(
-                        self, now=110., master=True, guard=True, claim=True):
+                        self, now=110., guard=True, claim=True):
                     self.write_costs(self.row)
                     self.assertEqual(self.press(index, fault)[0], [])
 

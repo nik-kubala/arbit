@@ -78,6 +78,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     PILOT_BOOKMAKERS as DEFAULT_PILOT_PAIR,
     PILOT_BOOKMAKERS_SET as ALLOWED_BOOKMAKERS,
     PILOT_DRY_PAIRS,
+    PILOT_V2_LIMITS,
     SESSION_BOOKMAKERS,
     PERMANENT_SESSION_GATES as _PERMANENT_HEALTH_GATES,
     _coerce_access_gate_kind,
@@ -3399,6 +3400,7 @@ class ExecBrokerHandler:
         if hasattr(self._browsers, "_busy_bookmakers_fn"):
             self._browsers._busy_bookmakers_fn = self._busy_warm_bookmakers
         self._financial = self._live_plan = None
+        self._dry_plan = None
         self._pilot_path: str | None = None
         self._prepare_began: dict[str, float] = {}
         self._submitting = False
@@ -3422,11 +3424,27 @@ class ExecBrokerHandler:
             except Exception:
                 pass
 
+    def _committed_pilot(self):
+        """Only an attempt committed under the original guard can outlive that guard."""
+        with self._state_lock:
+            return bool(self._active_attempt_id and self._active_audit_session is not None
+                        and not self._starting_attempt and not self._cleanup_in_flight
+                        and (self._dry_plan if self._active_dry_run else
+                             self._pilot_path and self._live_plan and
+                             self._live_plan["attempt_id"] == self._active_attempt_id))
+
+    def _pilot_draining(self):
+        return self._stopping() and self._committed_pilot() and not self._emergency()
+
+    def _attempt_stop(self):
+        return self._stopping() and not self._pilot_draining()
+
     def _financial_clear(self):
-        if self._stopping() or not _is_broker_live_allowed(self._env):
+        if self._attempt_stop() or not _is_broker_live_allowed(self._env):
             return False
         with self._state_lock:
-            return (not self._financial_stopped and not self._pending_warm_teardown_reason
+            return (not self._financial_stopped and (not self._pending_warm_teardown_reason
+                    or self._pending_warm_teardown_reason == "guard_stopped" and self._pilot_draining())
                     and not self._cleanup_in_flight and not self._teardown_in_flight
                     and not self._close_blocked() and (self._financial is None or not self._halted))
 
@@ -3464,7 +3482,8 @@ class ExecBrokerHandler:
                 return False
             self._financial_stopped = False
             self._financial = financial_preflight.PilotPreflight(
-                attempt_id, self._pilot_path, safety_clear=self._financial_clear, route_clear=self._pilot_route_clear)
+                attempt_id, self._pilot_path, safety_clear=self._financial_clear, route_clear=self._pilot_route_clear,
+                env=os.environ if self._env is None else self._env, draining=self._pilot_draining)
             return True
 
     def _pilot_route_clear(self, bookmaker, browser):
@@ -3670,6 +3689,7 @@ class ExecBrokerHandler:
             self._prepare_blocked.clear()
             self._submit_ready.clear()
             self._live_plan = None
+            self._dry_plan = None
             if self._pilot_path:
                 self._financial = None
             touched = self._touched_slots
@@ -3833,7 +3853,7 @@ class ExecBrokerHandler:
 
     def _pair_stopped(self, url: object = None) -> bool:
         # New exposure only. Cancellation and cleanup have their own account gates.
-        return (self._stopping() or any(account_access_stopped(b) for b in self._pair)
+        return (self._attempt_stop() or any(account_access_stopped(b) for b in self._pair)
                 or account_destination_stopped(url))
 
     def _bookmaker_slot_ready_for_submit(self, bookmaker: str) -> bool:
@@ -3918,7 +3938,7 @@ class ExecBrokerHandler:
             if self._active_audit_session is not session:
                 return _json_err(409, "no_active_attempt", "Pokus už nie je aktívny.")
             if (not self._active_dry_run and clean and ready
-                    and (self._halted or self._financial_stopped or self._stopping())):
+                    and (self._halted or self._financial_stopped or self._attempt_stop())):
                 result.update(status="UNCERTAIN", ready=False, selection_open=False, reason="approval_invalid")
                 clean = False
             if clean:
@@ -3939,7 +3959,8 @@ class ExecBrokerHandler:
         if account_destination_stopped(p.get("match_url")):
             return _access_stop_error()
         stake_eur = p.get("stake_eur")
-        if isinstance(stake_eur, bool) or not isinstance(stake_eur, int) or not (1 <= stake_eur <= (15 if self._active_dry_run else 45)):
+        limit = PILOT_V2_LIMITS.leg_cents // 100 if self._dry_plan else (15 if self._active_dry_run else 45)
+        if type(stake_eur) is not int or not 1 <= stake_eur <= limit:
             return _json_err(400, "invalid_stake", "stake_eur je mimo limitu.")
         if _dec_or_none(p.get("min_acceptable_odds")) is None:
             return _json_err(400, "invalid_odds", "Chýba platný min_acceptable_odds.")
@@ -4151,7 +4172,8 @@ class ExecBrokerHandler:
     def drain_active(self) -> bool:
         """Only an already committed attempt can keep the listener alive."""
         with self._state_lock:
-            self._halted = True
+            if not self._committed_pilot():
+                self._halted = True
             if self._active_attempt_id is None or self._active_audit_session is None:
                 return False
             self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or "guard_stopped"
@@ -4164,6 +4186,16 @@ class ExecBrokerHandler:
                 return False
             if op in ("record_step", "finish_attempt", "clear_betslips_and_park"):
                 return True
+            if self._pilot_draining() and not self._halted and not self._financial_stopped:
+                # All normal pair, order, claim, price and one-press checks still run.
+                if op == "prepare_parallel":
+                    return not self._pair_prepared
+                if not self._active_dry_run:
+                    if op == "pilot_costs":
+                        return (req.get("pair") == list(self._pair)
+                                and req.get("market_id") == self._live_plan["pilot_plan"]["market_id"])
+                    if op in ("submit_leg", "recheck_prepared_leg"):
+                        return req.get("bookmaker") == self._pair[int(self._first_accepted)]
             if self._active_dry_run or op not in ("cancel_leg_online", "query_ticket_status"):
                 return False
             book, p = req.get("bookmaker"), req.get("request")
@@ -4237,7 +4269,8 @@ class ExecBrokerHandler:
         if op == "pilot_costs":
             from surebet.execution.live_policy import valid_pair
             pair, market = req.get("pair"), req.get("market_id")
-            if (set(req) != {"op", "pair", "market_id"} or type(pair) is not list
+            if (set(req) - {"op", "pair", "market_id", "attempt_id"}
+                    or "attempt_id" in req and _validate_attempt_id(req["attempt_id"]) is None or type(pair) is not list
                     or not all(type(b) is str for b in pair) or not valid_pair(tuple(pair), "LIVE")
                     or type(market) is not str or not 0 < len(market) <= 512):
                 return _json_err(400, "schema_invalid", "Neplatná požiadavka na náklady.")
@@ -4250,8 +4283,10 @@ class ExecBrokerHandler:
             return {
                 "ok": True,
                 "halted": self._halted_snapshot(),
-                # Health is read-only. No submit guard is provisioned in this wave.
-                "exec_broker_live_allowed": False,
+                # Read-only deployment ceiling. No attempt is authorized by health.
+                "exec_broker_live_allowed": bool(self._pilot_path and not self._halted_snapshot()
+                    and not self._close_blocked() and financial_preflight.pilot_admission_clear(
+                        os.environ if self._env is None else self._env)),
                 "active_attempt_id": self._active_attempt_id,
                 "active_bookmaker": self._browsers.active_bookmaker,
                 "cpu_psi_avg10": _read_cpu_psi_avg10(self._cpu_psi_path),
@@ -4384,8 +4419,21 @@ class ExecBrokerHandler:
                 return _json_err(400, "invalid_request", "Neplatné attempt_id.")
             pair = req.get("pair", list(DEFAULT_PILOT_PAIR))
             from surebet.execution.live_policy import valid_pair
+            dry_plan = None
+            if req.get("dry_run", True) and "pilot_plan" in req:
+                from surebet.execution import pilot_settlement
+                plan = req["pilot_plan"]
+                if (req.get("dry_run") is not True or not pilot_settlement.is_v2(plan)
+                        or pilot_settlement.risks(plan) or pair != [l["bookmaker"] for l in plan["legs"]]):
+                    return _json_err(400, "schema_invalid", "Neplatný plán skúšky.")
+                stakes = [l["stake_cents"] for l in plan["legs"]]
+                if (any(s % 100 or not 100 <= s <= PILOT_V2_LIMITS.leg_cents for s in stakes)
+                        or sum(stakes) > PILOT_V2_LIMITS.total_cents):
+                    return _json_err(400, "invalid_stake", "Neplatné vklady skúšky.")
+                dry_plan = {l["bookmaker"]: (i, l["fixture"], l["market_id"], l["selection_id"], l["stake_cents"])
+                            for i, l in enumerate(plan["legs"], 1)}
             if type(req.get('dry_run', True)) is not bool or not isinstance(pair, list) or not all(isinstance(b,str) for b in pair) or not valid_pair(
-                    tuple(pair), 'DRY_RUN' if req.get('dry_run',True) else 'LIVE'):
+                    tuple(pair), 'DRY_RUN' if req.get('dry_run',True) and not dry_plan else 'LIVE'):
                 return _json_err(400, "invalid_pair", "Nepovolená dvojica.")
             if _is_dry_only_pair(pair) and (not self._is_warm_pool() or
                     (req.get('dry_run',True) and (req.get('dry_run') is not True or _is_broker_live_allowed(self._env)))):
@@ -4462,6 +4510,7 @@ class ExecBrokerHandler:
                     self._active_attempt_id = attempt_id
                     self._active_audit_session = sess
                     self._active_dry_run = dry_run
+                    self._dry_plan = dry_plan
                     self._live_plan = None if dry_run else {
                         "attempt_id": attempt_id, "pair": list(pair), "pilot_plan": req.get("pilot_plan")}
                     self._pair = tuple(pair)
@@ -4625,6 +4674,12 @@ class ExecBrokerHandler:
                 return _access_stop_error()
             if op in ("prepare_leg", "prepare_parallel", "recheck_prepared_leg", "submit_leg") and self._pair_stopped():
                 return _access_stop_error()
+            if self._active_dry_run and self._dry_plan:
+                if (attempt_id != self._active_attempt_id or op not in ("prepare_parallel", "clear_betslips_and_park")
+                        or len(books) != 2 or set(books) != set(self._pair)):
+                    return _json_err(409, "dry_only", "Povolená je iba príprava a vyčistenie oboch nôh.")
+                if op == "prepare_parallel" and self._pair_prepared:
+                    return _json_err(409, "prepare_retry_blocked", "Opakovaná príprava je zakázaná.")
             if self._active_dry_run and _is_dry_only_pair(self._pair):
                 if (not self._active_dry_run or attempt_id != self._active_attempt_id
                         or op not in ("prepare_parallel", "clear_betslips_and_park")
@@ -4658,7 +4713,7 @@ class ExecBrokerHandler:
             if self._stopping() and not self._drain_allows(op, req):
                 return _json_err(409, "guard_stopped", "Guard zastavil prijímanie pokusov.")
             session = self._active_audit_session
-            if _is_dry_only_pair(self._pair) and op == "prepare_parallel":
+            if (self._dry_plan or self._pilot_path or _is_dry_only_pair(self._pair)) and op == "prepare_parallel":
                 self._pair_prepared = True
             self._bookmaker_op_in_flight.update(books)
             if op == "submit_leg" and not self._active_dry_run:
@@ -4734,6 +4789,12 @@ class ExecBrokerHandler:
             for bk in books:
                 if error := self._validate_prepare(legs[bk]):
                     return error
+                if self._dry_plan:
+                    p = legs[bk]
+                    i, fixture, market, selection, cents = self._dry_plan[bk]
+                    if (p.get("leg"), p.get("fixture"), p.get("market_id"), p.get("selection_id"),
+                            p["stake_eur"] * 100) != (f"LEG{i}", fixture, market, selection, cents):
+                        return _json_err(409, "approval_mismatch", "Príprava sa nezhoduje s plánom skúšky.")
             shed_fn = getattr(self._browsers, "_maybe_shed_warm_slots", None)
             if callable(shed_fn):
                 shed_fn(exclude=set(books))

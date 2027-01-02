@@ -154,7 +154,7 @@ _PLAN_FIELDS = {"schema", "sport", "competition", "market_id", "identity_score",
                 "settlement_risk_codes", "settlement_tiers", "legs"}
 _LEG_FIELDS = {"bookmaker", "fixture", "market_id", "selection_id", "outcome", "native_role", "type_id",
                "rules_version", "stake_cents", "semantics", "event_start_at", "price"}
-_PLAN_PRICE = re.compile(r"[1-9][0-9]{0,11}(?:/[1-9][0-9]{0,11}|\.[0-9]{1,11})?")
+_PLAN_PRICE = re.compile(r"[1-9][0-9]{0,11}(?:/[1-9][0-9]{0,11})?")
 
 
 def _stamp(value):
@@ -170,7 +170,10 @@ def _plan_prices(plan):
                    or type(leg["semantics"]) is not dict or type(leg["price"]) is not str
                    or not _PLAN_PRICE.fullmatch(leg["price"]) for leg in plan["legs"])):
         raise PilotConflictError("schema_invalid")
-    return tuple(Fraction(leg["price"]) for leg in plan["legs"])
+    prices = tuple(Fraction(leg["price"]) for leg in plan["legs"])
+    if any(p <= 1 or str(p) != leg["price"] for p, leg in zip(prices, plan["legs"])):
+        raise PilotConflictError("schema_invalid")
+    return prices
 
 
 def _plan_end(plan):
@@ -194,9 +197,12 @@ class PilotTariff:
             raise PilotConflictError("fees_unknown") from None
 
     @classmethod
-    def read(cls, client, pair, market_id):
+    def read(cls, client, pair, market_id, *, attempt_id=None):
         try:
-            row = client.call({"op": "pilot_costs", "pair": list(pair), "market_id": market_id}, timeout_sec=2.5)
+            request = {"op": "pilot_costs", "pair": list(pair), "market_id": market_id}
+            if attempt_id is not None:
+                request["attempt_id"] = attempt_id
+            row = client.call(request, timeout_sec=2.5)
             if type(row) is not dict or set(row) != {"ok", "evidence"} or row["ok"] is not True:
                 raise PilotConflictError("fees_unknown")
         except PilotConflictError:
@@ -359,7 +365,7 @@ class PilotGrant:
     def current(self, client):
         """Reread the cost evidence. Only its observation times may move, and only forwards."""
         old = self.tariff.wire
-        new = PilotTariff.read(client, self.pair, old["market_id"]).wire
+        new = PilotTariff.read(client, self.pair, old["market_id"], attempt_id=self.attempt_id).wire
         moved = {"observed_at", "expires_at"}
         if (any(new[k] != v for k, v in old.items() if k not in moved) or any(new[k] < old[k] for k in moved)):
             raise PilotConflictError("approval_mismatch")

@@ -55,6 +55,7 @@ from .pilot_contracts import (
     PilotMode,
     PilotOpportunity,
     PilotPrepareRequest,
+    PilotPageBalance,
     PilotPrepareResult,
     PilotSessionStatus,
     PilotSubmitRequest,
@@ -763,12 +764,13 @@ class UnixSocketExecAuditStore:
             raise PilotDeferError("exec_broker_unavailable", "Exec-broker nie je nakonfigurovaný.")
         ts = time.time() if started_at is None else float(started_at)
         aid = generate_attempt_id(ts) if attempt_id is None else validate_attempt_id(attempt_id)
-        if not dry_run and pilot_settlement.risks(pilot_plan):
+        v2 = pilot_settlement.is_v2(pilot_plan)
+        if (not dry_run or v2) and pilot_settlement.risks(pilot_plan):
             raise PilotDeferError("settlement_proof_missing")
         resp = self._client.call(
             {"op": "start_attempt", "attempt_id": aid, "started_at": ts, "dry_run": dry_run,
              **({"pair": list(pair)} if pair != PILOT_BOOKMAKERS or not dry_run else {}),
-             **({"pilot_plan": pilot_plan} if not dry_run else {})},
+             **({"pilot_plan": pilot_plan} if not dry_run or v2 else {})},
             timeout_sec=15.0,
         )
         if not resp.get("ok"):
@@ -778,9 +780,10 @@ class UnixSocketExecAuditStore:
             if err == "access_stop" or err in DEFER_BROKER_ERROR_CODES:
                 raise PilotDeferError(err, detail)
             raise PilotUnavailableError(err, detail)
+        expected = "pilot_authorization/v2" if v2 else "financial_approval/v1"
         if not dry_run and (resp.get("ok") is not True or resp.get("attempt_id") != aid
                             or resp.get("dry_run") is not False
-                            or resp.get("preflight") != "financial_approval/v1"):
+                            or resp.get("preflight") != expected):
             raise PilotUnavailableError("approval_invalid", "Chýba potvrdenie finančnej kontroly.")
         adir = Path(str(resp.get("audit_dir") or (self.audit_root / aid)))
         recv_at = _finite_float_or_none(resp.get("exec_broker_received_at"))
@@ -947,6 +950,7 @@ class UnixSocketBookmakerAdapter:
             selection_open=sel_open,
             storno_available=raw.get("storno_available") if isinstance(raw.get("storno_available"), bool) else None,
             ticket_storno_deadline_at=dl,
+            page_balance=PilotPageBalance.from_wire(raw.get("page_balance")),
             prepare_token=str(raw.get("prepare_token") or f"prep:{request.command_id}"),
             anomaly_code=anom,
             reason=str(raw.get("reason") or raw_status.lower()),
@@ -1448,10 +1452,44 @@ def _pilot_times(raw, now):
     return times if len(times) == 2 else None
 
 
+def _identity_score(row: Mapping[str, Any]) -> float | None:
+    confidence = row.get("match_confidence")
+    score = confidence.get("score") if isinstance(confidence, Mapping) else None
+    if type(score) not in (int, float) or not 0 <= score <= 100:
+        return None
+    return float(score)
+
+
+def _entry_block(row: Mapping[str, Any], now: float) -> str | None:
+    """V2 considers the native observation before publication. It cannot revive a veto."""
+    if row.get("state") != "active" or row.get("live") or not row.get("key"):
+        return "inactive"
+    if any(row.get(k) for k in ("identity_conflict", "identity_blocked", "operator_blocked",
+                                "identity_mismatch", "pending_recheck")):
+        return "identity_conflict"
+    if (_identity_score(row) or 0) < 60:
+        return "identity_score_below_floor"
+    rv = row.get("revalidation") or {}
+    if not isinstance(rv, Mapping) or rv.get("status") == "invalidated":
+        return "revalidation_invalidated"
+    since = _finite_float_or_none(row.get("active_since"))
+    if not since or not 0 < since <= now:
+        return "snapshot_superseded"
+    for leg in row.get("legs") or ():
+        if not isinstance(leg, Mapping) or leg.get("source") not in ("prematch", "prematch-cdp"):
+            return "selection_proof_missing"
+        stamp = _finite_float_or_none(leg.get("observed_at"))
+        if not stamp or not 0 < stamp <= now:
+            return "selection_observation_invalid"
+        if not all(leg.get(k) for k in ("fixture", "market_id", "selection_id", "outcome")):
+            return "selection_proof_missing"
+    return None
+
+
 def arb_opp_to_pilot_opportunity(
     raw_opp: Mapping[str, Any],
     *,
-    now_ts: float | None = None, live_mode=False,
+    now_ts: float | None = None, live_mode=False, pilot_v2: bool = False,
 ) -> PilotOpportunity | None:
     """Convert an approved preparation pair without modifying identity or settlement."""
     if not isinstance(raw_opp, Mapping):
@@ -1516,6 +1554,8 @@ def arb_opp_to_pilot_opportunity(
         id_verified = False
 
     proof_times = _pilot_times(raw_opp, eff_now)
+    if pilot_v2 and (_entry_block(raw_opp, eff_now) or id_status in _HARD_BAD_ID):
+        return None
 
     # Preserve raw settlement classification verbatim
     sett_tiers = raw_opp.get("settlement_tiers") if isinstance(raw_opp.get("settlement_tiers"), Mapping) else None
@@ -1607,8 +1647,8 @@ def arb_opp_to_pilot_opportunity(
                 semantics=sem,
                 event_start_at=leg_start,
                 is_live=bool(lg.get("live") or lg.get("is_live") or is_live),
-                storno_verified=LIVE_CAPABILITIES[cbm].online_cancel_supported if live_mode else cbm not in NON_LIVE_BOOKMAKERS,
-                storno_activated=LIVE_CAPABILITIES[cbm].online_cancel_supported if live_mode else cbm not in NON_LIVE_BOOKMAKERS,
+                storno_verified=LIVE_CAPABILITIES[cbm].online_cancel_supported if live_mode or pilot_v2 else cbm not in NON_LIVE_BOOKMAKERS,
+                storno_activated=LIVE_CAPABILITIES[cbm].online_cancel_supported if live_mode or pilot_v2 else cbm not in NON_LIVE_BOOKMAKERS,
                 match_url=match_url,
                 event_name=lg_event_name,
                 home=lg_home,
@@ -1645,11 +1685,12 @@ def arb_opp_to_pilot_opportunity(
         settlement_proof=deepcopy(raw_opp.get("settlement_proof")),
         settlement_risk_codes=deepcopy(raw_opp.get("settlement_risk_codes")),
         settlement_conflict=(
-            pilot_settlement.publication_conflict(raw_opp)
-            or proof_times is None
-            or any(pilot_settlement.confirmation_conflict(leg, proof)
-                   for leg in raw_legs for proof in raw_opp["revalidation"]["legs"]
-                   if proof["bookmaker"] == leg["bookmaker"])
+            pilot_settlement.publication_conflict(raw_opp, **({"pilot_v2": True} if pilot_v2 else {}))
+            or (not pilot_v2 and proof_times is None)
+            or (proof_times is not None and any(
+                pilot_settlement.confirmation_conflict(leg, proof, **({"pilot_v2": True} if pilot_v2 else {}))
+                for leg in raw_legs for proof in raw_opp["revalidation"]["legs"]
+                if proof["bookmaker"] == leg["bookmaker"]))
             or raw_opp.get("market") != market or raw_opp.get("sport", sport) != sport
             or raw_opp.get("competition", league) != league
             or any(any(raw.get(k) != getattr(leg, k) for k in (
@@ -1663,6 +1704,8 @@ def arb_opp_to_pilot_opportunity(
         identity_conflict=raw_id_conflict,
         identity_valid_until=_finite_float_or_none(raw_opp.get("identity_valid_until")),
         extra={
+            "identity_score": _identity_score(raw_opp),
+            **({"pilot_policy": raw_opp.get("pilot_policy")} if pilot_v2 else {}),
             "profit": _finite_float_or_none(raw_opp.get("profit")),
             "klass": raw_klass,
             "group_key": str(raw_opp.get("group_key") or opp_id).strip(),
@@ -1686,7 +1729,7 @@ def arb_opp_to_pilot_opportunity(
 def _dispatch_identity(row):
     """Continuous proof identity, ignoring re-render time and object identity."""
     rv = row.get("revalidation") or {}
-    return (row.get("active_since"), rv.get("generation"), rv.get("fingerprint"), rv.get("status"),
+    return (row.get("pilot_policy"), _identity_score(row), row.get("active_since"), rv.get("generation"), rv.get("fingerprint"), rv.get("status"),
             rv.get("completed_at"), row.get("publication_verified"), row.get("actionable_until"),
             deepcopy(pilot_settlement.publication_scope(row)),
             deepcopy(pilot_settlement.selection_scope(rv.get("legs"))),
@@ -1748,6 +1791,11 @@ class PilotArbDispatcher:
         self._last_dry_match_attempted: dict[str, float] = {}
         self._last_skip_seen: dict[tuple[str, float | None, str, str], float] = {}
         self._thread: threading.Thread | None = None
+
+    def pilot_v2_enabled(self) -> bool:
+        from .pilot_contracts import PILOT_POLICY_V2
+        get = getattr(getattr(self._engine, "store", None), "get_config", None)
+        return callable(get) and getattr(get(), "pilot_policy", None) == PILOT_POLICY_V2
 
     def is_running(self) -> bool:
         with self._lock:
@@ -1856,7 +1904,9 @@ class PilotArbDispatcher:
         rejected = []
         refreshing = []
         decisions = []
+        from .pilot_contracts import PILOT_POLICY_V2
         observed_at = self._clock()
+        v2 = self.pilot_v2_enabled() if opps else False
         for opp in opps:
             if not isinstance(opp, Mapping):
                 continue
@@ -1879,7 +1929,15 @@ class PilotArbDispatcher:
                 if any(self._access_stopped(b) for b in bks):
                     rejected.append((opp, "access_stop"))
                     continue
-                if not _pilot_times(opp, self._clock()):
+                if v2 != (opp.get("pilot_policy") == PILOT_POLICY_V2):
+                    rejected.append((opp, "policy_changed"))
+                    continue
+                if v2:
+                    block = _entry_block(opp, observed_at)
+                    if block or is_current is None:
+                        rejected.append((opp, block or "snapshot_superseded"))
+                        continue
+                elif not _pilot_times(opp, self._clock()):
                     rv = opp.get("revalidation") or {}
                     if rv.get("status") == "refreshing":
                         # A scan during an in-flight job is not an execution decision.
@@ -1981,8 +2039,10 @@ class PilotArbDispatcher:
         mode = str(st.get("mode") or "off")
         run_mode = "LIVE" if mode == PilotMode.LIVE.value else "DRY_RUN"
 
+        from .pilot_contracts import PILOT_POLICY_V2
+        v2 = st.get("pilot_policy") == PILOT_POLICY_V2
         active_hours = st.get("active_hours")
-        dry_24x7_bypass = (
+        dry_24x7_bypass = not v2 and (
             run_mode == "DRY_RUN" and st.get("dry_run") is True
             and st.get("live_enabled") is not True and st.get("master_env_live_allowed") is not True
         )
@@ -1995,7 +2055,15 @@ class PilotArbDispatcher:
         grant = None
         grant_error = None
         for raw in candidates:
-            opp = arb_opp_to_pilot_opportunity(raw, now_ts=now, live_mode=run_mode == "LIVE")
+            if v2 != (raw.get("pilot_policy") == PILOT_POLICY_V2):
+                self._raw_skip(raw, "policy_changed", run_mode, now)
+                continue
+            if v2:
+                block = _entry_block(raw, now)
+                if block or is_current is None:
+                    self._raw_skip(raw, block or "snapshot_superseded", run_mode, now)
+                    continue
+            opp = arb_opp_to_pilot_opportunity(raw, now_ts=now, live_mode=run_mode == "LIVE", pilot_v2=v2)
             if opp is None:
                 self._raw_skip(raw, "conversion_rejected", run_mode, now)
                 continue
@@ -2014,11 +2082,11 @@ class PilotArbDispatcher:
                 reason = "access_stop"
             elif run_mode == "LIVE" and any(l.bookmaker not in st.get("enabled_books", LIVE_CAPABILITIES) for l in opp.legs):
                 reason = "book_disabled"
-            elif reval.get("status") == "refreshing":
+            elif not v2 and reval.get("status") == "refreshing":
                 reason = "revalidation_pending"
             elif reval.get("status") == "invalidated":
                 reason = "revalidation_invalidated"
-            elif run_mode == "LIVE" and (
+            elif not v2 and run_mode == "LIVE" and (
                 is_current is None or raw.get("publication_verified") is not True or reval.get("pilot") is not True
                 or raw.get("actionable") is not True or not opp.identity_verified
                 or (opp.extra["actionable_until"] or 0) <= now
@@ -2027,13 +2095,13 @@ class PilotArbDispatcher:
                 or reval.get("episode_since") != opp.extra["active_since"]
             ):
                 reason = "publication_unverified"
-            elif any(leg.confirmed_at is None for leg in opp.legs):
+            elif not v2 and any(leg.confirmed_at is None for leg in opp.legs):
                 reason = "selection_proof_missing"
             if reason:
                 self._record_skip_dedup(opp=opp, mode=run_mode, blocks=(reason,), detail=reason, now=now)
                 continue
             roi = _finite_float_or_none(opp.extra.get("profit")) or 0.0
-            if run_mode == 'LIVE':
+            if run_mode == 'LIVE' and not v2:
                 from . import live_policy as live
                 from .pilot_contracts import PilotConflictError
                 a,b = opp.legs
@@ -2150,7 +2218,9 @@ class PilotArbDispatcher:
                     return self._stop
 
             def claim(at: float) -> bool:
-                if run_mode == 'LIVE' and (not at < opp.extra['actionable_until'] or not all(
+                if v2 and not self.pilot_v2_enabled():
+                    return False
+                if not v2 and run_mode == 'LIVE' and (not at < opp.extra['actionable_until'] or not all(
                         type(l.confirmed_at) in (float,int) and 0 < l.confirmed_at <= at for l in opp.legs)):
                     return False
                 if is_current is not None and not is_current(opp.opportunity_id):
