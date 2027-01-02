@@ -173,47 +173,46 @@ unavailable (e.g. `proxmox2`) or fails/hits a provider limit. Models by alias:
 | Exploration, code reading, extraction, routine implementation, bugfixes, unit tests, scripts | Worker chain: Mistral `max`, fallback DeepSeek TR `max`. Never Astra, Opus or Neon. |
 | UI design, media/video (`assets/ui`, local and gitignored), large logs/PDFs | Astra `high`/`xhigh` or Neon (fallback `gemini-4-neon`) |
 | Heavy architecture, `surebet/execution`, Lean/formal, critical bugs | Astra `high`/`xhigh`, Opus `high` or Neon |
-| Cross-model read-only review, adversarial audit (`shared`) | Opus or Neon primary; DeepSeek as cheap second reviewer (blocking-first: Neon + DeepSeek; all-around: Opus + DeepSeek); Mistral only optional P2/precision pass; always a different model family than the author |
+| Cross-model read-only review, adversarial audit (`shared`) | Default cheap dual screen DeepSeek + Mistral; escalate to Neon (blocking/P1) or Opus (contracts/P2) on risk/triggers; always a different model family than the author |
 
 **Automated cross-model PR review loop** — evaluated at most **once per complete PR** by the top-level orchestrator;
 delegated subagents never run it (they implement, test, report back). Exploratory runs, experiment branches and Draft
-PRs skip review until the owner promotes the branch to a ready-to-merge PR into `main`. Default is 1 reviewer per PR;
-dual review is reserved for high-risk changes:
-- **1× (default):** PRs requiring review that do not meet the dual-review list below.
-- **Dual review (2×, parallel) — high-risk:** touches `surebet/execution/`, `deploy/` (systemd, Phase B, proxy
-  probe), `formal/`, proxy/security/redaction, SQLite schemas/migrations, LIVE gates, the bookmaker registry, public
-  API contracts, or >10 files. Launch two independent cross-family reviewers on the same exact SHA/diff in parallel
-  (never sequentially); primary = stronger blocking reviewer, secondary = edge-case/P2 coverage. Every `P0`/`P1`
-  from either reviewer blocks merge and must be fixed or explicitly waived by the owner. Skip dual review for docs,
-  UI/CSS, test-only, renames and small low-risk diffs (≈2× tokens for mostly P2 findings). This list overrides the
-  0-extra-review exemptions below.
+PRs skip review until the owner promotes the branch to a ready-to-merge PR into `main`. The orchestrator chooses the
+reviewer pair from the diff and cheap-screen result; default is an always-on cheap dual screen:
+- **Default cheap dual screen (every ready non-trivial PR):** **DeepSeek + Mistral** in parallel on the same SHA.
+  DeepSeek = broad P1/P2 recall; Mistral = low-volume P2/precision. It is cheap triage, not the only gate on
+  high-risk changes: Mistral + DeepSeek alone caught only ~48 % of blocking tasks in the study.
+- **High-risk pair, known from the diff (2×, parallel):** replace the cheap screen with **Neon + DeepSeek** for
+  blocking/P1 sensitivity (20/22 blocking tasks on the dual set; 28 TP / 1 FP / 2 FN on Neon's 77 tasks) or
+  **Opus + DeepSeek** for broad contracts/P2/all-finding recall. High-risk = touches `surebet/execution/`,
+  `deploy/` (systemd, Phase B, proxy probe), `formal/`, proxy/security/redaction, SQLite schemas/migrations, LIVE
+  gates, the bookmaker registry, public API contracts, or >10 files. Use **Opus + Neon** only for critical/incident/
+  LIVE-adjacent changes or owner request; this list overrides the 0-extra-review exemptions below.
+- **Escalate from cheap screen:** add/replace with **Neon** when the cheap screen returns any `P0`/`P1` or
+  `CHANGES_REQUESTED`, cheap reviewers disagree on blocking, or blocking/P1 risk dominates. Add/replace with **Opus**
+  when the diff is contract/architecture-heavy, >10 files, or broad P2/all-finding coverage matters. On low-risk PRs
+  with cheap dual `APPROVE` and no `P0`/`P1`, merge without premium (CI suffices).
+- **Never:** Mistral alone as blocking gate, Mistral + DeepSeek alone on high-risk changes, same model family as
+  author, or a third reviewer by default. Do not escalate just because the cheap screen reports many P2; triage P2
+  first. Skip review for docs, UI/CSS, test-only, renames and small low-risk diffs unless owner asks.
 - **Flagship orchestrator** (Opus/Astra/Neon) + Flash/DeepSeek subagents (≤10 files, non-critical): 0 extra review
   — orchestrator inspects child output at integration; CI covers regressions.
 - **Standalone Flash/DeepSeek PR:** 0 review for docs/`AGENTS.md`/tests/lint/fixtures/dead-code removal (CI
   suffices); 1× read-only flagship review (`antigravity` → `gemini-pro-orchestrator-neon`, fallback `opencode` →
   `anthropic/claude-opus-5-6` or `openai/gpt-6.3-astra` `high`) for production runtime code.
 
-**Reviewer pair selection (cheap-model substitution):**
-- **Max quality (both premium):** Opus + Neon. Neon is the more blocking-sensitive reviewer; Opus covers broad
-  contracts and P2 breadth.
-- **All-around with one premium:** Opus + DeepSeek — highest all-finding recall/P1 with one premium; weaker blocking
-  recall than Neon + DeepSeek on the overlapping dual set.
-- **Blocking-first with one premium:** Neon + DeepSeek — best cheap blocking gate (20/22 blocking tasks on the dual
-  set; 28 TP / 1 FP / 2 FN on Neon's 77 tasks). Use when blocking/P1 matters more than P2 breadth.
-- **Mistral:** optional low-volume P2/precision pass only; never the sole pair or blocking gate. Mistral + DeepSeek
-  alone misses too many blocking/P2 findings. Do not add Mistral to an existing Neon + DeepSeek blocking OR gate
-  (more FP blocks, little recall gain); a third reviewer is not the default.
-
-1. **Dispatch:** call `orchestrator_capabilities` first, then launch a strictly read-only reviewer via
-   `delegate_task` (`isolation: "shared"`, `mode: "wait"`). Author Claude (Opus/Sonnet) or GPT (Astra/Sol) →
-   `antigravity` → `gemini-pro-orchestrator-neon` (fallback `gemini-4-neon`, or the opposite family on `opencode`
-   when `antigravity` is unavailable). Author Gemini (Neon) → `opencode` → `anthropic/claude-opus-5-6` (`high`)
-   or `openai/gpt-6.3-astra` (`high`). Reviewer inspects the diff against `origin/main`, checks AGENTS.md
-   compliance (no scratch files like `docs/superpowers/...`), security/contract/migration invariants and targeted
-   tests; returns `APPROVE` or `CHANGES REQUESTED` with `P0`/`P1`/`P2`/`P3` findings (`file:line`; P0/P1 block,
-   P2/P3 non-blocking). The brief must request P0–P3 counts explicitly. For dual review, launch both reviewers in
-   the same turn on the same SHA with the same brief; each must return `APPROVE` or `CHANGES REQUESTED`. A reviewer
-   who later disproves a finding retracts it in a follow-up; use corrected counts and verdicts.
+1. **Dispatch:** call `orchestrator_capabilities` first; choose the pair by risk/triggers above, then launch strictly
+   read-only reviewers via `delegate_task` (`isolation: "shared"`, `mode: "wait"`). Author Claude (Opus/Sonnet) or
+   GPT (Astra/Sol) → `antigravity` → `gemini-pro-orchestrator-neon` (fallback `gemini-4-neon`, or the opposite
+   family on `opencode` when `antigravity` is unavailable). Author Gemini (Neon) → `opencode` →
+   `anthropic/claude-opus-5-6` (`high`) or `openai/gpt-6.3-astra` (`high`). Reviewer inspects the diff against
+   `origin/main`, checks AGENTS.md compliance (no scratch files like `docs/superpowers/...`), security/contract/
+   migration invariants and targeted tests; returns `APPROVE` or `CHANGES REQUESTED` with `P0`/`P1`/`P2`/`P3`
+   findings (`file:line`; P0/P1 block, P2/P3 non-blocking). The brief must request P0–P3 counts explicitly. For
+   dual review, launch both reviewers in the same turn on the same SHA with the same brief; each must return
+   `APPROVE` or `CHANGES REQUESTED`. If the cheap screen triggers premium escalation, start the premium reviewer
+   on the same SHA without waiting for edits, blind to the cheap findings unless adjudicating a specific contested
+   finding. A reviewer who later disproves a finding retracts it in a follow-up; use corrected counts and verdicts.
 2. **Fix & delta re-verify:** on `CHANGES REQUESTED` (any `P0`/`P1`), the author fixes all `P0`/`P1` (and
    worthwhile `P2`), re-runs affected tests, commits/pushes, then requests a delta-only re-verification on the
    reviewer's thread (`t3_thread_send` + `t3_thread_wait` if available, else a delta `delegate_task` over
