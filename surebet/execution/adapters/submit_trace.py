@@ -5,12 +5,16 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, fields
 
+from ..storno import PILOT_V2_STORNO_RESERVE_S
+
 # No approved measurement for response, decision and both cancellation
 # presses yet. Never accept this value from a request, a page or a quote.
 APPROVED_STORNO_RESERVE_S: float | None = None
 
 
-def storno_reserve():
+def storno_reserve(*, pilot_v2=False):
+    if pilot_v2 is True:
+        return PILOT_V2_STORNO_RESERVE_S
     if not _positive(APPROVED_STORNO_RESERVE_S):
         raise ValueError("press_deadline_missing")
     return APPROVED_STORNO_RESERVE_S
@@ -107,23 +111,32 @@ class PressDeadline:
 
     @classmethod
     def first(cls, *, plan_at, preparation_at, start1_at, start2_at, publication_at,
-              price_at, identity_at, journal_max_at, other_at=()):
+              price_at, identity_at, journal_max_at, other_at=(), pilot_v2=False):
         """Fold any further binding limits (e.g. approval expiry) into the v1 minimum."""
-        limits = plan_at, preparation_at, start1_at, start2_at, publication_at, price_at, identity_at
+        external = (publication_at, price_at, identity_at)
+        if pilot_v2 is True:
+            external = tuple(t for t in external if t is not None)
+        limits = plan_at, preparation_at, start1_at, start2_at, *external
         if type(other_at) is not tuple or not _positive(*limits, *other_at):
             raise ValueError("press_deadline_missing")
+        if pilot_v2 is True:
+            limits += (min(plan_at, preparation_at, start1_at) - PILOT_V2_STORNO_RESERVE_S,)
         return cls(1, None, None, min(*limits, *other_at), journal_max_at)
 
     @classmethod
     def second(cls, *, plan_at, preparation_at, start1_at, start2_at, publication_at,
                price_at, identity_at, journal_max_at, ticket_storno_deadline_at, accepted_at,
-               window_s, storno_activated, reserve_s, confirmed2_at, prior_storno_at, other_at=()):
+               window_s, storno_activated, reserve_s, confirmed2_at, prior_storno_at, other_at=(), pilot_v2=False):
         """Earlier storno bounds constrain D1; extra press limits constrain D2 only."""
+        external = (publication_at, price_at, identity_at)
+        if pilot_v2 is True:
+            external = tuple(t for t in external if t is not None)
         if (storno_activated is not True or type(prior_storno_at) is not tuple
                 or type(other_at) is not tuple
-                or not _positive(plan_at, preparation_at, start1_at, start2_at, publication_at,
-                                 price_at, identity_at, ticket_storno_deadline_at, accepted_at,
+                or not _positive(plan_at, preparation_at, start1_at, start2_at, *external,
+                                 ticket_storno_deadline_at, accepted_at,
                                  window_s, reserve_s, confirmed2_at, *prior_storno_at, *other_at)
+                or pilot_v2 is True and reserve_s < PILOT_V2_STORNO_RESERVE_S
                 or confirmed2_at < accepted_at):
             raise ValueError("press_deadline_missing")
         # Check the source timestamp here; v1 carries only the resulting limits.
@@ -132,8 +145,9 @@ class PressDeadline:
             raise ValueError("press_clock_regressed")
         d1 = min(plan_at, preparation_at, ticket_storno_deadline_at,
                  accepted_at + window_s, start1_at, *prior_storno_at)
-        d2 = min(d1 - reserve_s, start2_at, confirmed2_at + 15, publication_at, price_at, identity_at,
-                 *other_at)
+        d2 = min(d1 - reserve_s, start2_at, *external, *other_at)
+        if pilot_v2 is not True:
+            d2 = min(d2, confirmed2_at + 15)
         if d2 <= confirmed2_at:
             raise ValueError("press_deadline_expired")
         return cls(2, d1, d2, d2, journal_max_at)
