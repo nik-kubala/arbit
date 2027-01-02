@@ -50,7 +50,7 @@ EXPECTED_MIN_PUBLIC_THEOREMS = {
     "WholeEuroAlloc": 40,
     "LedgerInvariants": 113,
     "SubsetIdentity": 44,
-    "ExecutionStateMachine": 148,
+    "ExecutionStateMachine": 151,
     "ArbPartitionR19": 66,
 }
 EXPECTED_VERIFIER_SCRIPTS = (

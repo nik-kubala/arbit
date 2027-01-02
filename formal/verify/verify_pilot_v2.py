@@ -23,7 +23,7 @@ Covers the 5 supplementary Pilot v2 invariant suites without weakening any legac
       `BrokerPreflight` reject versioned plans, `PilotPreflight` fresh SQLite read,
       score >= 60, kickoff, live-browser net ROI, `first_filled`, `claim_current`,
       permanent gate close on refusal, HALT latch, `ExecBrokerHandler` DRY isolation,
-      single-intent `PilotArmGuard` and `drain_active` guard loss HALT.
+      single-intent `PilotArmGuard`, committed owner drain and emergency stop.
   - Suite V2-5 (`v2_repeatable_proven_end_3_tickets_and_halt`):
       `LedgerInvariants.lean` Section 7 — repeatable reservations only after proven
       terminal end (`HEDGED`, `STORNO_CONFIRMED` with refund credit, `ABORTED`), `FAILED`
@@ -325,6 +325,11 @@ class LeanV2BrokerGate:
     guard_clear: bool = True
     first_filled: bool = False
     active_grant: dict[str, Any] | None = None
+
+
+def lean_v2_guard_allows(running, emergency, start, owner, requested):
+    """Effective guard permission; claim and safety are separate checks."""
+    return not emergency and (running or (not start and owner is not None and owner == requested))
 
 
 def lean_v2_broker_check(
@@ -724,7 +729,17 @@ def run_spec_only_v2_suites(stats: Any) -> dict[str, Any]:
     gate = LeanV2BrokerGate(attempt_id="a1", active_grant=grant)
     g2, ok = lean_v2_broker_check(gate, mode="LIVE", env_live=True, allow_unverified=False, req_attempt_id="a1", req_binding="b" * 64, is_submit=True, is_leg2=False, claim_current=False, prices_net_ok=True, route_clear=True, safety_clear=True, now=1010.0)
     sa.check(not ok and g2.closed, s4, "gate_close", "refusal closes gate permanently")
-    sa.record_suite(s4, 7, 1, sa.assertions - a0, d0)
+    for owner in (None, "a1", "other"):
+        for start in (False, True):
+            for emergency in (False, True):
+                allowed = lean_v2_guard_allows(False, emergency, start, owner, "a1")
+                _, accepted = lean_v2_broker_check(
+                    replace(gate, guard_clear=allowed), mode="LIVE", env_live=True, allow_unverified=False,
+                    req_attempt_id="a1", req_binding=grant["binding"], is_submit=True, is_leg2=False,
+                    claim_current=True, prices_net_ok=True, route_clear=True, safety_clear=True, now=1010.0)
+                sa.check(accepted == (owner == "a1" and not start and not emergency), s4,
+                         f"guard:{owner}:{start}:{emergency}", "only the existing owner may finish")
+    sa.record_suite(s4, 19, 13, sa.assertions - a0, d0)
 
     # V2-5 spec: repeatable proven end, 3 tickets/book, HALT
     s5 = "v2_spec_repeatable_proven_end_3_tickets_halt"
@@ -1405,14 +1420,20 @@ def _suite_v2_4_grant_broker(sa: _StatsAdapter) -> None:
                 # Broker PilotPreflight: valid start, mismatch closes permanently, HALT blocks, submit checks
                 costs_json = json.dumps({"schema": "pilot_cost_table/v2", "entries": [tariff.wire]}).encode()
                 safety = [True]
+                draining = [False]
+                def fresh_gate():
+                    return fp.PilotPreflight(aid, str(pilot_path), safety_clear=lambda: safety[0],
+                                             route_clear=lambda *_: True, env={"PHASE_B_LIVE_EXECUTION": "1"},
+                                             draining=lambda: draining[0])
+
                 with (
                     patch.object(fp, "_read_root", return_value=costs_json),
-                    patch.object(fp, "_guard_clear", return_value=True),
-                    patch.object(fp, "_metrics", return_value=(16.0, 5.0)),
-                    patch.object(fp, "_master_clear", return_value=True),
+                    patch.object(fp, "_guard_clear", return_value=True) as guard,
+                    patch.object(fp, "_metrics", return_value=(16 * 1024**2, Decimal("5"))),
+                    patch.object(fp, "_master_clear", return_value=False),
                     patch.object(fp.time, "time", side_effect=lambda: clock[0]),
                 ):
-                    gate = fp.PilotPreflight(aid, str(pilot_path), safety_clear=lambda: safety[0], route_clear=lambda *_: True)
+                    gate = fresh_gate()
                     req = dict(attempt_id=aid, pair=["FortunaSK", "NikeSK"], pilot_plan=plan)
                     gate.check(req)
                     sa.check(not gate.expired(), suite, "preflight_start_ok", "valid reservation accepted")
@@ -1433,8 +1454,18 @@ def _suite_v2_4_grant_broker(sa: _StatsAdapter) -> None:
                     sa.check(still_closed, suite, "preflight_stays_closed", "closed gate must refuse replay")
 
                     # Fresh gate: HALT closes the running attempt
-                    gate2 = fp.PilotPreflight(aid, str(pilot_path), safety_clear=lambda: safety[0], route_clear=lambda *_: True)
+                    gate2 = fresh_gate()
                     gate2.check(req)
+                    guard.return_value = False
+                    new_gate = fresh_gate()
+                    try:
+                        new_gate.check(req)
+                    except fp.PreflightDenied:
+                        pass
+                    sa.check(new_gate.expired(), suite, "guard_admission", "lost guard must stop new admission")
+                    draining[0] = True
+                    gate2.check(req)
+                    sa.check(not gate2.expired(), suite, "guard_finish", "the committed attempt may continue")
                     safety[0] = False
                     halt_denied = False
                     try:
@@ -1445,6 +1476,8 @@ def _suite_v2_4_grant_broker(sa: _StatsAdapter) -> None:
 
                     # Fresh gates: submit requires first_filled before Leg 2 and claim_current
                     safety[0] = True
+                    guard.return_value = True
+                    draining[0] = False
                     preps = {
                         leg["bookmaker"]: SimpleNamespace(
                             ready=True, status="READY", bookmaker=leg["bookmaker"],
@@ -1470,7 +1503,7 @@ def _suite_v2_4_grant_broker(sa: _StatsAdapter) -> None:
                         market_id=plan["legs"][0]["market_id"], selection_id=plan["legs"][0]["selection_id"],
                         outcome=plan["legs"][0]["outcome"],
                     )
-                    gate_l2 = fp.PilotPreflight(aid, str(pilot_path), safety_clear=lambda: safety[0], route_clear=lambda *_: True)
+                    gate_l2 = fresh_gate()
                     l2_before_fill_denied = False
                     try:
                         gate_l2.check(req, book="NikeSK", prepared=preps["NikeSK"], submit=submit_l2, cached=preps)
@@ -1479,7 +1512,7 @@ def _suite_v2_4_grant_broker(sa: _StatsAdapter) -> None:
                     sa.check(l2_before_fill_denied and gate_l2.expired(), suite,
                              "preflight_leg2_requires_first_filled", "LEG2 submit before first_filled must deny")
 
-                    gate_noclaim = fp.PilotPreflight(aid, str(pilot_path), safety_clear=lambda: safety[0], route_clear=lambda *_: True)
+                    gate_noclaim = fresh_gate()
                     noclaim_denied = False
                     try:
                         gate_noclaim.check(req, book="FortunaSK", prepared=preps["FortunaSK"], submit=submit_l1, cached=preps)
@@ -1495,12 +1528,12 @@ def _suite_v2_4_grant_broker(sa: _StatsAdapter) -> None:
                             submitted_at=clock[0], grant=grant,
                             check_finance=lambda: grant.check_tx(bridge, db, store, balances, pol, "LEG1"),
                         )
-                    gate_claimed = fp.PilotPreflight(aid, str(pilot_path), safety_clear=lambda: safety[0], route_clear=lambda *_: True)
+                    gate_claimed = fresh_gate()
                     gate_claimed.check(req, book="FortunaSK", prepared=preps["FortunaSK"], submit=submit_l1, cached=preps)
                     sa.check(not gate_claimed.expired(), suite,
                              "preflight_submit_accepts_current_claim", "submit with valid LEG1 claim accepted")
 
-                # ExecBrokerHandler: drain_active latches HALT and rejects new start_attempt
+                # Without a committed plan even a matching attempt ID cannot buy a drain.
                 h = br.ExecBrokerHandler(
                     audit_dir=tmp / "audit", profiles_dir=tmp / "profiles",
                     browser_manager=Mock(),
@@ -1513,6 +1546,21 @@ def _suite_v2_4_grant_broker(sa: _StatsAdapter) -> None:
                          suite, "broker_drain_latches_halt", "drain_active must latch HALT")
                 sa.check(h._drain_allows("start_attempt", {"attempt_id": "att-new"}) is False,
                          suite, "broker_drain_blocks_new_start", "drain must block new attempts")
+                for emergency in (False, True):
+                    for requested in (aid, "att-new"):
+                        for start in (False, True):
+                            with h._state_lock:
+                                h._halted = h._active_dry_run = False
+                                h._live_plan = req
+                                h._first_accepted = False
+                                h._stopping = lambda: True
+                                h._emergency = lambda: emergency
+                            allowed = h._drain_allows("start_attempt" if start else "submit_leg",
+                                                     {"attempt_id": requested, "bookmaker": "FortunaSK"})
+                            expected = lean_v2_guard_allows(False, emergency, start, aid, requested)
+                            sa.check(allowed == expected, suite, f"broker_drain:{emergency}:{requested}:{start}",
+                                     "guard permission must match the committed owner")
+                            trans += 1
         finally:
             journal.close()
             store.close()

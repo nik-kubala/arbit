@@ -5260,11 +5260,27 @@ def legacyMicroAcceptsSchema (schema : PlanSchema) : Bool :=
 def pilotV2AcceptsSchema (schema : PlanSchema) : Bool :=
   schema == .versionedV2
 
+/-- Effective permission for this request. A committed owner expires at the drain
+deadline. Neither the owner nor the automatic guard can override emergency STOP. -/
+def pilotV2GuardAllows (running emergency isStart : Bool) (owner : Option Nat) (req : Nat) : Bool :=
+  !emergency && (running || (!isStart && decide (owner = some req)))
+
+theorem pilotV2_guard_stopped_iff_committed_continuation
+    (emergency isStart : Bool) (owner : Option Nat) (req : Nat) :
+    pilotV2GuardAllows false emergency isStart owner req = true ↔
+      emergency = false ∧ isStart = false ∧ owner = some req := by
+  simp [pilotV2GuardAllows]
+
+theorem pilotV2_emergency_blocks_even_committed
+    (running isStart : Bool) (owner : Option Nat) (req : Nat) :
+    pilotV2GuardAllows running true isStart owner req = false := by
+  simp [pilotV2GuardAllows]
+
 structure PilotV2BrokerGate where
   attemptId : Nat
   closed : Bool
   halted : Bool
-  guardClear : Bool
+  guardClear : Bool  -- pilotV2GuardAllows for the current request
   firstFilled : Bool
   activeGrant : Option PilotV2AuthGrant
   deriving Repr, DecidableEq
@@ -5434,6 +5450,17 @@ theorem pilotV2_halt_or_guard_loss_blocks_submit
     | inl hg => simp [pilotV2BrokerStep, hg]
     | inr hs => simp [pilotV2BrokerStep, hs]
 
+theorem pilotV2_automatic_stop_preserves_owner_preflight
+    (gate : PilotV2BrokerGate) (mode : PilotOpMode) (envLive allowUnverified : Bool)
+    (reqBind now : Nat) (isSubmit isLeg2 claimCur pricesOk routeOk safetyOk : Bool) :
+    pilotV2BrokerStep {gate with
+      guardClear := pilotV2GuardAllows false false false (some gate.attemptId) gate.attemptId}
+      mode envLive allowUnverified gate.attemptId reqBind
+      isSubmit isLeg2 claimCur pricesOk routeOk safetyOk now =
+    pilotV2BrokerStep {gate with guardClear := true} mode envLive allowUnverified gate.attemptId reqBind
+      isSubmit isLeg2 claimCur pricesOk routeOk safetyOk now := by
+  simp [pilotV2GuardAllows]
+
 end Surebet.ExecutionStateMachine
 
 /-! ## Axiom Verification (`#print axioms` for every public theorem) -/
@@ -5586,3 +5613,6 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.pilotV2_refusal_permanently_closes_gate
 #print axioms Surebet.ExecutionStateMachine.pilotV2_submit_requires_exact_bound_grant_and_claim
 #print axioms Surebet.ExecutionStateMachine.pilotV2_halt_or_guard_loss_blocks_submit
+#print axioms Surebet.ExecutionStateMachine.pilotV2_guard_stopped_iff_committed_continuation
+#print axioms Surebet.ExecutionStateMachine.pilotV2_emergency_blocks_even_committed
+#print axioms Surebet.ExecutionStateMachine.pilotV2_automatic_stop_preserves_owner_preflight

@@ -229,6 +229,16 @@ class PilotV2PureModelTests(unittest.TestCase):
         )
         self.assertFalse(ok_after)
 
+    def test_guard_drain_only_covers_the_committed_owner(self) -> None:
+        v2 = _load_v2()
+        for owner in (None, "other", "active"):
+            for start in (False, True):
+                for emergency in (False, True):
+                    self.assertEqual(v2.lean_v2_guard_allows(False, emergency, start, owner, "active"),
+                                     owner == "active" and not start and not emergency)
+                    self.assertEqual(v2.lean_v2_guard_allows(True, emergency, start, owner, "active"),
+                                     not emergency)
+
     def test_repeatable_ledger_proven_end_3_tickets_and_halt(self) -> None:
         v2 = _load_v2()
         st = v2.lean_v2_ledger_init()
