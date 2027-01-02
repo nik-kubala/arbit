@@ -3154,7 +3154,7 @@ class BaseBrowserExecutionAdapter:
             if not logged_out_reason and (login_wall or final_login):
                 logged_out_reason = "login_wall"
             is_in, bal_minor, bal_txt, sel_used = self._read_logged_in_and_balance()
-            if is_in and session_denied(self._driver.query_all):
+            if is_in and session_denied(self._driver.query_all, bookmaker=self.bookmaker):
                 logged_out_reason = "conflicting_session"
             issue = marker_problem(is_in, bool(logged_out_reason))
             if issue == "conflicting_session":

@@ -164,7 +164,7 @@ class TestFortunaHeaders(unittest.TestCase):
         page = _Page(url, {"button#my-account-button": [_Node()]})
 
         def query(selector):
-            if selector.startswith("header"):
+            if selector == "header[data-logged-in]":
                 raise RuntimeError("unreadable")
             return []
 
