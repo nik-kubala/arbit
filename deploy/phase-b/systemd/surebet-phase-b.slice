@@ -15,4 +15,4 @@ MemorySwapMax=0
 # Nižšia priorita voči surebet-server zberačom (CPUWeight=20) je vynútená cez CPUWeight=10, IOWeight=10 a Nice=10 na službách.
 CPUWeight=10
 IOWeight=10
-TasksMax=512
+TasksMax=1024

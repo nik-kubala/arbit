@@ -15,7 +15,7 @@
 | Súbor | Účel |
 |---|---|
 | `provision-phase-b.sh` | Idempotentná príprava izolovaného účtu `surebet-exec`, adresárov (`0750`/`0700`), skriptov a `systemd` šablón. Predvolený režim je `--dry-run`; zmeny na serveri vyžadujú explicitné `--apply` ako `root`. |
-| `systemd/surebet-phase-b.slice` | Vyhradený cgroup slice pre celý Phase B stack: `MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=512` (zámerne **bez** `CPUQuota=`). |
+| `systemd/surebet-phase-b.slice` | Vyhradený cgroup slice pre celý Phase B stack: `MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=1024` (zámerne **bez** `CPUQuota=`). |
 | `systemd/surebet-phase-b-exec.service` | Hlavná služba exekúcie (bez `[Install]`, `Restart=no`, `User=surebet-exec`, `Nice=10`, `CPUWeight=10`, `IOWeight=10`, `Environment=PHASE_B_LIVE_EXECUTION=0`, väzba na `surebet-server-collection-guard.service` a plný `systemd` sandbox). |
 | `systemd/surebet-phase-b-xvfb.service` | On-demand `Xvfb` displej `:99` so `StopWhenUnneeded=yes`, `BindsTo=surebet-server-collection-guard.service`, `Nice=10` (0 RAM v nečinnosti). |
 | `systemd/surebet-phase-b-vnc.service` | On-demand `x11vnc` výhradne na `127.0.0.1:5999` cez SSH tunel s povinným `-rfbauth`, `-forever -shared -timeout 300`, `RuntimeMaxSec=1800`, `BindsTo=surebet-server-collection-guard.service`, `Nice=10` a jadrovým `IPAddressDeny=any` + `IPAddressAllow=localhost`. |

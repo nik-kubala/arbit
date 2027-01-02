@@ -420,7 +420,7 @@ class TestSystemdUnitsAndEnvTemplates(unittest.TestCase):
         self.assertNotIn("CPUQuota", sl, "CPUQuota= is forbidden (triggers cgroup v2 CPU PSI Guard STOP)")
         self.assertEqual(sl["CPUWeight"], ["10"])
         self.assertEqual(sl["IOWeight"], ["10"])
-        self.assertEqual(sl["TasksMax"], ["512"])
+        self.assertEqual(sl["TasksMax"], ["1024"])
 
     def test_all_readonly_systemd_units_forbid_cpu_quota_and_keep_safety_guards(self) -> None:
         units = sorted(p for p in SYSTEMD_DIR.iterdir() if p.is_file())
