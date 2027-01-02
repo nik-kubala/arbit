@@ -173,7 +173,7 @@ unavailable (e.g. `proxmox2`) or fails/hits a provider limit. Models by alias:
 | Exploration, code reading, extraction, routine implementation, bugfixes, unit tests, scripts | Worker chain: Mistral `max`, fallback DeepSeek TR `max`. Never Astra, Opus or Neon. |
 | UI design, media/video (`assets/ui`, local and gitignored), large logs/PDFs | Astra `high`/`xhigh` or Neon (fallback `gemini-4-neon`) |
 | Heavy architecture, `surebet/execution`, Lean/formal, critical bugs | Astra `high`/`xhigh`, Opus `high` or Neon |
-| Cross-model read-only review, adversarial audit (`shared`) | Astra, Opus or Neon, always a different model family than the author |
+| Cross-model read-only review, adversarial audit (`shared`) | Opus or Neon primary; DeepSeek as cheap second reviewer (blocking-first: Neon + DeepSeek; all-around: Opus + DeepSeek); Mistral only optional P2/precision pass; always a different model family than the author |
 
 **Automated cross-model PR review loop** — evaluated at most **once per complete PR** by the top-level orchestrator;
 delegated subagents never run it (they implement, test, report back). Exploratory runs, experiment branches and Draft
@@ -193,16 +193,27 @@ dual review is reserved for high-risk changes:
   suffices); 1× read-only flagship review (`antigravity` → `gemini-pro-orchestrator-neon`, fallback `opencode` →
   `anthropic/claude-opus-5-6` or `openai/gpt-6.3-astra` `high`) for production runtime code.
 
+**Reviewer pair selection (cheap-model substitution):**
+- **Max quality (both premium):** Opus + Neon. Neon is the more blocking-sensitive reviewer; Opus covers broad
+  contracts and P2 breadth.
+- **All-around with one premium:** Opus + DeepSeek — highest all-finding recall/P1 with one premium; weaker blocking
+  recall than Neon + DeepSeek on the overlapping dual set.
+- **Blocking-first with one premium:** Neon + DeepSeek — best cheap blocking gate (20/22 blocking tasks on the dual
+  set; 28 TP / 1 FP / 2 FN on Neon's 77 tasks). Use when blocking/P1 matters more than P2 breadth.
+- **Mistral:** optional low-volume P2/precision pass only; never the sole pair or blocking gate. Mistral + DeepSeek
+  alone misses too many blocking/P2 findings. Do not add Mistral to an existing Neon + DeepSeek blocking OR gate
+  (more FP blocks, little recall gain); a third reviewer is not the default.
+
 1. **Dispatch:** call `orchestrator_capabilities` first, then launch a strictly read-only reviewer via
    `delegate_task` (`isolation: "shared"`, `mode: "wait"`). Author Claude (Opus/Sonnet) or GPT (Astra/Sol) →
    `antigravity` → `gemini-pro-orchestrator-neon` (fallback `gemini-4-neon`, or the opposite family on `opencode`
    when `antigravity` is unavailable). Author Gemini (Neon) → `opencode` → `anthropic/claude-opus-5-6` (`high`)
    or `openai/gpt-6.3-astra` (`high`). Reviewer inspects the diff against `origin/main`, checks AGENTS.md
    compliance (no scratch files like `docs/superpowers/...`), security/contract/migration invariants and targeted
-   tests; returns `APPROVE` or `CHANGES REQUESTED` with `P0`/`P1`/`P2` findings (`file:line`). For dual review,
-   launch both reviewers in the same turn on the same SHA with the same brief; each must return `APPROVE` or
-   `CHANGES REQUESTED`. A reviewer who later disproves a finding retracts it in a follow-up; use corrected counts
-   and verdicts.
+   tests; returns `APPROVE` or `CHANGES REQUESTED` with `P0`/`P1`/`P2`/`P3` findings (`file:line`; P0/P1 block,
+   P2/P3 non-blocking). The brief must request P0–P3 counts explicitly. For dual review, launch both reviewers in
+   the same turn on the same SHA with the same brief; each must return `APPROVE` or `CHANGES REQUESTED`. A reviewer
+   who later disproves a finding retracts it in a follow-up; use corrected counts and verdicts.
 2. **Fix & delta re-verify:** on `CHANGES REQUESTED` (any `P0`/`P1`), the author fixes all `P0`/`P1` (and
    worthwhile `P2`), re-runs affected tests, commits/pushes, then requests a delta-only re-verification on the
    reviewer's thread (`t3_thread_send` + `t3_thread_wait` if available, else a delta `delegate_task` over
@@ -210,8 +221,8 @@ dual review is reserved for high-risk changes:
 3. **Hard cap:** max 3 rounds (1 initial + up to 2 delta re-verifications). Unresolved `P0`/`P1` after round 3 →
    stop and escalate the exact findings to the owner; never loop indefinitely.
 4. **Owner handoff:** on `APPROVE` (0 `P0` / 0 `P1`) from every required reviewer, finalize/push the PR; the final
-   Slovak report lists reviewer model(s), rounds, final verdict(s), findings caught and resolved, and any findings
-   retracted after follow-up.
+   Slovak report lists reviewer model(s), rounds, final verdict(s), P0–P3 counts, findings caught and resolved, and
+   any findings retracted after follow-up.
 
 ---
 Older code references: §5.2 → proxy rules in both subsystem guides; §9 → section 3 (Collection guard);
