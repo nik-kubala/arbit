@@ -25,6 +25,7 @@ import json
 import re
 import time
 from collections.abc import Mapping
+from contextlib import nullcontext
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
@@ -223,6 +224,24 @@ _INITIAL_HIT_JS = """function(pt) {
     if (Math.abs(s.x+s.width/2-pt[0]) > 0.5 || Math.abs(s.y+s.height/2-pt[1]) > 0.5)
         return {ok:false, reason:'target-changed'};
     return (""" + _CDP_HIT_TEST + """).call(this, pt);
+}"""
+
+_STICKY_STAKE_COVER = """(field, [x, y, wrapper, modal]) => {
+    const root = field.closest(wrapper);
+    const hit = document.elementFromPoint(x, y);
+    const selector = 'input[data-test="betslip-payin-input"]';
+    if (!field.isConnected || !field.matches(selector) || document.querySelectorAll(selector).length !== 1 ||
+        !root || document.querySelectorAll(wrapper).length !== 1 ||
+        !hit || hit.localName !== 'button' || !root.contains(hit) || hit.closest(modal) ||
+        getComputedStyle(hit).position !== 'static') return false;
+    const r = field.getBoundingClientRect();
+    if (Math.abs(r.left + r.width / 2 - x) > .5 || Math.abs(r.top + r.height / 2 - y) > .5) return false;
+    for (let p = hit.parentElement; p && p !== root; p = p.parentElement) {
+        const style = getComputedStyle(p);
+        if (style.position === 'fixed' || p.contains(field)) return false;
+        if (style.position === 'sticky') return p.localName === 'div' && style.bottom !== 'auto';
+    }
+    return false;
 }"""
 
 
@@ -981,6 +1000,21 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             return
         self._driver.wait_ms(40)
 
+    def _stake_behind_footer(self, el, blocked, context):
+        """Only select a scroll strategy. The normal hit proof is mandatory afterwards."""
+        if (not context or context[0] is not self or context[3] != "PREPARE"
+                or not isinstance(blocked.portal, Mapping) or blocked.portal.get("present") is not False
+                or not isinstance(blocked.close, Mapping) or blocked.close.get("present") is not False):
+            return False
+        args = [blocked.cx, blocked.cy, ",".join(self._selectors.betslip_wrapper),
+                _MODAL + ', dialog, [role="dialog"], [aria-modal="true"]']
+        if isinstance(el, ActiveCdpElement):
+            return el._call_on_remote("function(a){return (" + _STICKY_STAKE_COVER + ")(this,a)}",
+                                      [{"value": args}]) is True
+        if isinstance(el, PlaywrightElement) and el._pinned:
+            return el._locator.evaluate(_STICKY_STAKE_COVER, args) is True
+        return False
+
     def _scroll_odds_button(self, el: BrowserElement) -> None:
         # One scroll to a non-centre viewport slot, so a fixed cover at the old centre misses.
         move = ("const r = %s.getBoundingClientRect(); const vh = window.innerHeight || 1;"
@@ -1073,13 +1107,24 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                     and not portal_present
                     and isinstance(cy, (int, float))
                     and not isinstance(cy, bool)
-                    and cy < 220
+                    and (cy < 220 or (cy >= 220 and data_test == "betslip-payin-input"))
                 ):
-                    dispose = getattr(el, "dispose_hit_proof", None)
-                    if callable(dispose):
-                        dispose()
-                    self._scroll_element_center(el)
-                    retry_xy, retry_err = super()._prepare_click_target(el)
+                    pin = cy >= 220 and isinstance(el, PlaywrightElement)
+                    with (el._pin(500) if pin else nullcontext(el)) as original:
+                        if cy >= 220 and not self._stake_behind_footer(original, blocked, context):
+                            self._last_hit_error = blocked
+                            return xy, err
+                        dispose = getattr(el, "dispose_hit_proof", None)
+                        if callable(dispose):
+                            dispose()
+                        self._scroll_element_center(el)
+                        retry_xy, retry_err = super()._prepare_click_target(el)
+                        if pin and not retry_err and el._locator.evaluate(
+                                "(el, old) => el === old", original._locator, timeout=500) is not True:
+                            el.dispose_hit_proof()
+                            meta["dismiss_veto"] = "target_replaced"
+                            self._last_hit_error = blocked
+                            return None, err
                     if not retry_err and retry_xy is not None:
                         return retry_xy, None
                     retry_blocked = getattr(self, "_last_hit_error", None)
