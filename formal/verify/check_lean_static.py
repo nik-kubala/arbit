@@ -48,7 +48,7 @@ EXPECTED_ROOTS = (
 EXPECTED_MIN_PUBLIC_THEOREMS = {
     "ArbPartition": 44,
     "WholeEuroAlloc": 40,
-    "LedgerInvariants": 113,
+    "LedgerInvariants": 114,
     "SubsetIdentity": 44,
     "ExecutionStateMachine": 151,
     "ArbPartitionR19": 66,

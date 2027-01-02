@@ -239,6 +239,11 @@ class PilotV2PureModelTests(unittest.TestCase):
                     self.assertEqual(v2.lean_v2_guard_allows(True, emergency, start, owner, "active"),
                                      not emergency)
 
+    def test_open_fee_bound_survives_partial_credit_and_midnight(self) -> None:
+        v2 = _load_v2()
+        for principal, paid, due in ((1200, 0, 1203), (700, 1, 702), (700, 5, 700), (0, 1, 0)):
+            self.assertEqual(v2.lean_v2_open_cost(principal, 3, paid), due)
+
     def test_repeatable_ledger_proven_end_3_tickets_and_halt(self) -> None:
         v2 = _load_v2()
         st = v2.lean_v2_ledger_init()

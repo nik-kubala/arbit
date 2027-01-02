@@ -3841,6 +3841,19 @@ def v2UpdateAttempt : List V2Attempt → Nat → (V2Attempt → V2Attempt) → L
   | a :: rest, aid, f =>
       if a.aid = aid then f a :: rest else a :: v2UpdateAttempt rest aid f
 
+/-- Outstanding exposure for one accepted leg, in cents. `paid` is the sum
+    of effective credit fees over the whole ticket, including earlier days. -/
+def v2OpenCost (principal ceiling paid : Nat) : Nat :=
+  if principal = 0 then 0 else principal + (ceiling - paid)
+
+/-- No credit releases a second allowance: while open the total fee provision
+    is at least the ceiling, with no duplication of actual payments. -/
+theorem pilotV2_open_cost_conservation (principal ceiling paid : Nat) :
+    paid + v2OpenCost principal ceiling paid =
+      if principal = 0 then paid else principal + max ceiling paid := by
+  unfold v2OpenCost
+  split <;> omega
+
 structure PilotV2LedgerState where
   liveArmed : Bool
   halted : Bool
@@ -3849,6 +3862,7 @@ structure PilotV2LedgerState where
   activeAid : Option Nat
   attempts : List V2Attempt
   policyDailyCap : PilotBook → Nat
+  -- Current effective daily losses plus outstanding risk (including v2OpenCost).
   dailyLossCents : Nat
   dailyLossCap : Nat
 
@@ -4616,6 +4630,7 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.pilotLedger_crash_ack_blocks_claims_with_exposure
 #print axioms Surebet.LedgerInvariants.pilotLedger_acknowledge_crash_generation_zero_exposure
 #print axioms Surebet.LedgerInvariants.pilotLedger_crash_reconcile_ack_blocks_parallel_leg1_regression
+#print axioms Surebet.LedgerInvariants.pilotV2_open_cost_conservation
 #print axioms Surebet.LedgerInvariants.pilotV2_next_attempt_requires_proven_terminal_end
 #print axioms Surebet.LedgerInvariants.pilotV2_finish_unproven_latches_halt_and_blocks_next
 #print axioms Surebet.LedgerInvariants.pilotV2_failed_disarms_live

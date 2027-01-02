@@ -410,6 +410,11 @@ class LeanV2LedgerState:
     policy_daily: int = 5
 
 
+def lean_v2_open_cost(principal: int, ceiling: int, paid: int) -> int:
+    """Conservation form of LedgerInvariants.pilotV2_open_cost_conservation."""
+    return 0 if principal == 0 else principal + max(ceiling, paid) - paid
+
+
 def lean_v2_ledger_init(*, policy_daily: int = 5, daily_loss_cap: int = PILOT_V2_DAILY_LOSS_CENTS) -> LeanV2LedgerState:
     return LeanV2LedgerState(daily_loss_cap=min(daily_loss_cap, PILOT_V2_DAILY_LOSS_CENTS), policy_daily=policy_daily)
 
@@ -1640,7 +1645,7 @@ def _suite_v2_5_repeatable_ledger(sa: _StatsAdapter) -> None:
                 tariff = PilotTariff.from_wire(dict(
                     schema="pilot_costs/v2", revision="2" * 40, pair=["FortunaSK", "NikeSK"],
                     market_id="totals_2.5", outcomes=["leg1", "leg2"],
-                    costs=[[0] * 24, [0] * 24], source="reviewed_tariff",
+                    costs=[[1] * 24, [2] * 24], source="reviewed_tariff",
                     observed_at=t0 - 10, expires_at=t0 + 600,
                 ))
 
@@ -1717,6 +1722,9 @@ def _suite_v2_5_repeatable_ledger(sa: _StatsAdapter) -> None:
                     first = claim_and_fill(g, bals, "LEG1", "ACCEPTED", 100, f"L1-{aid}", opp_id)
                     claim_and_fill(g, bals, "LEG2", "ACCEPTED", 100, f"L2-{aid}", opp_id, first=first)
                     finish(aid, PilotAttemptStatus.HEDGED)
+                    exposure = lean_v2_open_cost(100, 1, 0) + lean_v2_open_cost(100, 2, 0)
+                    sa.check(bridge.one_shot_risk(store) == (0, i * exposure), suite,
+                             f"open_costs_after_hedge:{i}", "every open ticket retains its own fee ceiling")
                     cfg = store.get_config()
                     sa.check(cfg.live_enabled and not cfg.halted, suite, f"reopen_after_hedged:{i}", f"cfg={cfg}")
                     trans += 1
@@ -1739,6 +1747,8 @@ def _suite_v2_5_repeatable_ledger(sa: _StatsAdapter) -> None:
 
                 # Next Bratislava day: rejected LEG1 does not consume quota; FAILED disarms LIVE
                 clock[0] += 86_400
+                sa.check(bridge.one_shot_risk(store) == (0, 3 * exposure), suite,
+                         "open_costs_across_midnight", "open fees survive the daily ticket reset")
                 _seed_logged_in_sessions(store, clock[0])
                 tariff = PilotTariff.from_wire(dict(
                     schema="pilot_costs/v2", revision="2" * 40, pair=["FortunaSK", "NikeSK"],
