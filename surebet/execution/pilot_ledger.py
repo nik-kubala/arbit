@@ -1234,7 +1234,7 @@ class PilotLedgerBridge:
             conn.commit()
             return receipt
 
-    def check_pilot_enable_tx(self, db, store):
+    def check_pilot_enable_tx(self, db, store, *, candidates=None):
         """Arming needs no plan and grants nothing. At least one pair must be able to start now."""
         now_us = self._now_us()
         now = now_us / 1_000_000
@@ -1245,6 +1245,8 @@ class PilotLedgerBridge:
         reason = PilotConflictError("insufficient_live_books")
         books = [b for b, row in policy["books"].items() if row["enabled"]]
         for pair in ((a, b) for a in books for b in books):
+            if candidates is not None and pair not in candidates:
+                continue
             if pair[0] == pair[1] or not permits_leg(pair[0], first=True) or not permits_leg(pair[1], first=False):
                 continue
             try:
@@ -1253,7 +1255,7 @@ class PilotLedgerBridge:
                 # The press itself requires a newer page balance than a login check.
                 if any((store._read_session_tx(b).balance_minor or 0) < 100 for b in pair):
                     raise PilotConflictError("availability_unknown")
-                return
+                return pair
             except (PilotConflictError, PilotLedgerError) as exc:
                 reason = PilotConflictError(exc.code)
         raise reason

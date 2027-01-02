@@ -454,6 +454,6 @@ def _active_reservation(db, attempt_id, now):
         (attempt_id, "pilot-" + attempt_id, now, now, PILOT_POLICY_V2, attempt_id)).fetchone()
 
 
-def check_pilot_enable_tx(bridge, db, store):
+def check_pilot_enable_tx(bridge, db, store, *, candidates=None):
     """Pass as `check_finance` to PilotStore.update_config, inside submission_snapshot()."""
-    bridge.check_pilot_enable_tx(db, store)
+    return bridge.check_pilot_enable_tx(db, store, candidates=candidates)

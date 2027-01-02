@@ -343,6 +343,66 @@ class Evidence(Lab):
 
 
 class Selection(Lab):
+    def test_enable_rolls_back_if_approved_pair_disappears_or_is_not_reported(self):
+        policy = self.store.live_policy()
+        policy["books"]["Tipos"]["enabled"] = True
+        self.store.set_live_policy(policy)
+        _seed_logged_in_sessions(self.store, self.now)
+        self.store.update_session_state("Tipos", dict(status="logged_in", healthy=True,
+                                                      logged_in=True, checked_at=self.now))
+        for pair in (None, (), PAIR):
+            stopped = set()
+
+            def authorize_pair():
+                stopped.add("NikeSK")
+                return pair
+
+            with self.subTest(pair=pair), self.assertRaises(PilotPreconditionError):
+                self.store.update_config({"mode": "live"}, check_finance=authorize_pair,
+                                         access_check=stopped.__contains__)
+            self.assertFalse(self.store.get_config().live_enabled)
+
+    def test_enable_requires_one_common_broker_policy_session_and_ledger_pair(self):
+        _seed_logged_in_sessions(self.store, self.now)
+        client = Mock()
+        engine = pilot_engine.PilotEngine(self.store, self.journal, UnixSocketExecAuditStore(client),
+                                          exec_client=client, ledger_bridge=self.bridge, env=LIVE,
+                                          clock=lambda: self.now)
+        self.enterContext(patch.object(engine, "_trigger_warm_sync_async"))
+        health = dict(ok=True, halted=False, exec_broker_live_allowed=True, pilot_live_pairs=[list(PAIR)])
+        for change in (dict(pilot_live_pairs=[]), dict(pilot_live_pairs=[["FortunaSK", "Tipos"]]),
+                       dict(halted=True), dict(ok=False), dict(exec_broker_live_allowed=False),
+                       dict(pilot_live_pairs=[list(PAIR), ["NikeSK"]])):
+            client.health.return_value = dict(health, **change)
+            with self.subTest(change=change), self.assertRaises(PilotPreconditionError):
+                engine.update_config({"mode": "live"})
+            self.assertFalse(self.store.get_config().live_enabled)
+        policy = self.store.live_policy()
+        policy["books"]["Tipos"]["enabled"] = True  # no login or active account
+        self.store.set_live_policy(policy)
+        client.health.return_value = health
+        keeper = Mock()
+        engine.session_keeper = keeper
+        keeper.access_stopped.side_effect = lambda b: b == "NikeSK"
+        with self.assertRaises(PilotPreconditionError):
+            engine.update_config({"mode": "live"})
+        keeper.access_stopped.side_effect = lambda b: b == "Tipos"
+        self.assertTrue(engine.update_config({"mode": "live"})["live_enabled"])
+        self.assertFalse(engine.ledger_blockers())
+        self.assertTrue(engine.ledger_blockers(pair=("FortunaSK", "Tipos")))
+
+    def test_stopped_unrelated_account_does_not_veto_the_verified_pair_or_lift_staleness(self):
+        policy = self.store.live_policy()
+        policy["books"]["Tipos"]["enabled"] = True
+        self.store.set_live_policy(policy)
+        _seed_logged_in_sessions(self.store, self.now)
+        stopped = lambda b: b == "Tipos"
+        self.assertTrue(self.store.build_status(access_check=stopped)["can_enable_live"])
+        self.now += self.store.max_session_age_sec + 1
+        stale = self.store.build_status(access_check=stopped)
+        self.assertFalse(stale["can_enable_live"])
+        self.assertIn("session_NikeSK_stale", stale["enable_live_blockers"])
+
     def test_v2_cannot_inherit_or_request_overnight_dry_bypass(self):
         self.store.update_config({"pilot_policy": PILOT_POLICY_LEGACY, "active_hours_enabled": False})
         status = self.store.update_config({"pilot_policy": PILOT_POLICY_V2, "mode": "dry_run"}, env={})

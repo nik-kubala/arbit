@@ -1218,8 +1218,11 @@ class PilotStore:
             _, count, _, _ = self._today_counts_tx(self._now(now_ts))
             return count
 
-    def _require_live_pair_tx(self, access_check: Callable[[str], bool] | None = None) -> None:
-        if not has_accessible_live_pair(live.enabled(self.live_policy()), access_check):
+    def _require_live_pair_tx(self, access_check: Callable[[str], bool] | None = None, *, pair=None) -> None:
+        enabled = live.enabled(self.live_policy())
+        if pair is not None:
+            enabled = tuple(book for book in pair if book in enabled)
+        if not has_accessible_live_pair(enabled, access_check):
             raise PilotPreconditionError("precondition_failed", "insufficient_live_books",
                                          reasons=["insufficient_live_books"])
 
@@ -1255,21 +1258,28 @@ class PilotStore:
         enabled = live.enabled(self.live_policy())
         if not has_accessible_live_pair(enabled, access_check):
             blockers.append("insufficient_live_books")
-        # STOP can only add a veto. Retain every configured freshness check.
+        # v2 can arm only if the same two books are both current and accessible.
+        # Legacy requires every configured login. VNC remains global for both.
+        fresh = []
+        session_blocks = []
         for bm in enabled:
             if bm not in sessions:
-                blockers.append(f"session_{bm}_not_logged_in")
+                session_blocks.append(f"session_{bm}_not_logged_in")
                 continue
             s = sessions[bm]
-            if not s.logged_in or s.status != PilotSessionStatus.LOGGED_IN or s.auto_login_hold:
-                blockers.append(f"session_{bm}_not_logged_in")
+            if (not s.logged_in or s.status != PilotSessionStatus.LOGGED_IN or s.auto_login_hold
+                    or cfg.pilot_policy == PILOT_POLICY_V2 and s.needs_attention):
+                session_blocks.append(f"session_{bm}_not_logged_in")
             elif (
                 s.checked_at is None
                 or (now_ts - float(s.checked_at)) > self.max_session_age_sec
-                or float(s.checked_at) > now_ts + 60.0
+                or float(s.checked_at) > now_ts + (0 if cfg.pilot_policy == PILOT_POLICY_V2 else 60.0)
             ):
-                # Fail closed against ~22-min idle session expiry AND future-skewed checked_at (> now + 60s)
-                blockers.append(f"session_{bm}_stale")
+                session_blocks.append(f"session_{bm}_stale")
+            else:
+                fresh.append(bm)
+        if cfg.pilot_policy != PILOT_POLICY_V2 or not has_accessible_live_pair(fresh, access_check):
+            blockers.extend(session_blocks)
         if vnc_active_bm is not None:
             blockers.append("vnc_login_active")
         return (master_env_ok, blockers, vnc_active_bm)
@@ -1378,7 +1388,7 @@ class PilotStore:
         env: Mapping[str, str] | None = None,
         recent_audit_count: int | None = None,
         access_check: Callable[[str], bool] | None = None,
-        check_finance: Callable[[], None] | None = None,
+        check_finance: Callable[[], tuple[str, str] | None] | None = None,
         expected_pilot_policy: str | None = None,
     ) -> dict[str, Any]:
         """Validate & atomically persist ``POST /api/pilot/config`` updates (R21 locks #1-#4)."""
@@ -1685,9 +1695,12 @@ class PilotStore:
                 )
                 # The filesystem veto can change independently of the SQLite lock.
                 if arming_live:
-                    if check_finance is not None:
-                        check_finance()
-                    self._require_live_pair_tx(access_check)
+                    checked = check_finance() if check_finance is not None else None
+                    if cfg.pilot_policy == PILOT_POLICY_V2 and (
+                            type(checked) is not tuple or not all(type(b) is str for b in checked)
+                            or not live.valid_pair(checked, "LIVE")):
+                        raise PilotPreconditionError("precondition_failed", reasons=["approval_invalid"])
+                    self._require_live_pair_tx(access_check, pair=checked if cfg.pilot_policy == PILOT_POLICY_V2 else None)
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:

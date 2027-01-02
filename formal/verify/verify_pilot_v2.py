@@ -1321,7 +1321,7 @@ def _suite_v2_4_grant_broker(sa: _StatsAdapter) -> None:
         env = {"PHASE_B_LIVE_EXECUTION": "1"}
         store = PilotStore(pilot_path, clock=now_fn, env=env)
         _seed_logged_in_sessions(store, t0)
-        store.update_config({"pilot_policy": PILOT_POLICY_V2, "active_hours_enabled": False}, now_ts=t0)
+        store.update_config({"pilot_policy": PILOT_POLICY_V2}, now_ts=t0)
         migrate(None, bt_path, now=now_us())
         ledger = Ledger(bt_path, now=now_us)
         ids = {c: configure(ledger, k, now_us()) for c, k in (("FortunaSK", "fortuna"), ("NikeSK", "nike"))}
@@ -1622,7 +1622,7 @@ def _suite_v2_5_repeatable_ledger(sa: _StatsAdapter) -> None:
         now_us = lambda: int(clock[0] * 1_000_000)
         store = PilotStore(tmp / "pilot.sqlite3", clock=now_fn, env={"PHASE_B_LIVE_EXECUTION": "1"})
         _seed_logged_in_sessions(store, t0)
-        store.update_config({"pilot_policy": PILOT_POLICY_V2, "active_hours_enabled": False}, now_ts=t0)
+        store.update_config({"pilot_policy": PILOT_POLICY_V2}, now_ts=t0)
         bt_path = tmp / "bettracker.sqlite3"
         migrate(None, bt_path, now=now_us())
         ledger = Ledger(bt_path, now=now_us)
@@ -1806,7 +1806,7 @@ def _suite_v2_5_repeatable_ledger(sa: _StatsAdapter) -> None:
         now_a_us = lambda: int(clock_a[0] * 1_000_000)
         store_a = PilotStore(tmp_amb / "pilot.sqlite3", clock=now_a, env={"PHASE_B_LIVE_EXECUTION": "1"})
         _seed_logged_in_sessions(store_a, t0)
-        store_a.update_config({"pilot_policy": PILOT_POLICY_V2, "active_hours_enabled": False}, now_ts=t0)
+        store_a.update_config({"pilot_policy": PILOT_POLICY_V2}, now_ts=t0)
         bt_amb = tmp_amb / "bettracker.sqlite3"
         migrate(None, bt_amb, now=now_a_us())
         ledger_a = Ledger(bt_amb, now=now_a_us)

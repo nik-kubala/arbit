@@ -48,6 +48,7 @@ from ..bookmaker_registry import DISPLAY_NAMES, SK_BOOKS, account_access_stopped
 from ..session_balance import display_balance
 from . import analytics_overview
 from ..proxy_probe import ERRORS as PROBE_ERRORS
+from ..execution.live_policy import pilot_pairs_from_wire
 from ..execution.pilot_contracts import (
     LIVE_CAPABILITIES,
     has_accessible_live_pair,
@@ -1097,11 +1098,22 @@ def _normalize_status_response(
         blockers.append("vnc_login_active")
     if not has_accessible_live_pair(bk for bk in enabled if not sessions[bk]["access_stopped"]):
         blockers.append("insufficient_live_books")
-    for bk in enabled:
-        if not sessions[bk]["logged_in"]:
-            blockers.append(f"session_{bk}_not_logged_in")
-        elif bk in stale_books:
-            blockers.append(f"session_{bk}_stale")
+    ready_pairs = []
+    if v2:
+        for pair in pilot_pairs_from_wire(raw.get("pilot_live_pairs")):
+            if all(b in enabled and sessions[b]["logged_in"] and not sessions[b]["access_stopped"]
+                   and not sessions[b].get("auto_login_hold") and not sessions[b].get("needs_attention")
+                   and not sessions[b].get("manual_vnc_required") and b not in stale_books
+                   and sessions[b]["last_checked_at"] <= now_val for b in pair):
+                ready_pairs.append(list(pair))
+        if not ready_pairs and "insufficient_live_books" not in blockers:
+            blockers.append("insufficient_live_books")
+    if not ready_pairs:
+        for bk in enabled:
+            if not sessions[bk]["logged_in"]:
+                blockers.append(f"session_{bk}_not_logged_in")
+            elif bk in stale_books:
+                blockers.append(f"session_{bk}_stale")
 
 
     if isinstance(raw.get("enable_live_blockers"), list):
@@ -1199,6 +1211,7 @@ def _normalize_status_response(
         "whole_euro_only": True,
         "can_enable_live": can_enable_live,
         "enable_live_blockers": blockers,
+        "pilot_live_pairs": ready_pairs,
         "vnc_active_bookmaker": vnc_active_bk,
         "sessions": sessions,
         "recent_audit_count": recent_audits,
@@ -2340,8 +2353,9 @@ def register_pilot_routes(
             res = fn(timeout_sec=1.0)
             if isinstance(res, Mapping):
                 snap = {
-                    "ok": bool(res.get("ok")),
-                    "exec_broker_live_allowed": bool(res.get("exec_broker_live_allowed")),
+                    "ok": res.get("ok") is True,
+                    "exec_broker_live_allowed": res.get("exec_broker_live_allowed") is True,
+                    "pilot_live_pairs": res.get("pilot_live_pairs") if res.get("halted") is False else [],
                     # Broker starts with halted=True until a PilotStore sync
                     # (warm_sync with halted=False and a newer halted_read_at)
                     # arrives. This is a transient connection wait, NOT a pilot
@@ -2643,6 +2657,11 @@ def register_pilot_routes(
 
     def _format_status(raw: Mapping[str, Any]) -> dict[str, Any]:
         store = getattr(pilot_service, 'store', None)
+        eb_health = _get_exec_broker_health()
+        if raw.get("pilot_policy") == PILOT_POLICY_V2:
+            ready = getattr(pilot_service, "pilot_ready_pairs", None)
+            pairs = ready(eb_health) if callable(ready) else ()
+            raw = dict(raw, pilot_live_pairs=[list(pair) for pair in pairs])
         policy = None
         if hasattr(store, 'live_policy'):
             policy = store.live_policy()
@@ -2707,7 +2726,6 @@ def register_pilot_routes(
                         sess["vnc"] = copy.deepcopy(cached)
                     else:
                         active_vnc_cache.pop(bk, None)
-        eb_health = _get_exec_broker_health()
         desired_warm, desired_reason = compute_desired_warm(status)
         broker_block: str | None = None
         if eb_health is not None:

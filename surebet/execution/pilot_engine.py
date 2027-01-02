@@ -2079,13 +2079,40 @@ class PilotEngine:
         status['can_enable_live'] = not status['enable_live_blockers']
         return status
 
-    def ledger_blockers(self):
+    def pilot_ready_pairs(self, health):
+        """Intersect the broker's ordered pairs with local policy, logins and active accounts."""
+        if (not isinstance(health, Mapping) or health.get("ok") is not True
+                or health.get("halted") is not False or health.get("exec_broker_live_allowed") is not True):
+            return ()
+        pairs = live.pilot_pairs_from_wire(health.get("pilot_live_pairs"))
+        if not pairs:
+            return ()
+        enabled = live.enabled(self.store.live_policy())
+        sessions = self.store.get_all_sessions()
+        stopped = getattr(self.session_keeper, "access_stopped", None)
+        now = self._now()
+        usable = {b for b in enabled if (s := sessions.get(b)) is not None
+                  and s.logged_in and s.status == PilotSessionStatus.LOGGED_IN
+                  and not (s.needs_attention or s.login_active or s.auto_login_hold)
+                  and s.checked_at is not None and 0 <= now - s.checked_at <= self.store.max_session_age_sec
+                  and (s.balance_minor or 0) >= 100 and not account_access_stopped(b, stopped)}
+        return tuple(pair for pair in pairs if usable.issuperset(pair)
+                     and self._broker_bound(*(self.adapters.get(b) for b in pair))
+                     and not self.ledger_blockers(pair=pair))
+
+    def ledger_blockers(self, *, pair=None):
         try:
             if self.store.has_unmapped_submits():
                 return ['unmapped_exposure']
             books = live.enabled(self.store.live_policy())
             if self.store.get_config().pilot_policy == PILOT_POLICY_V2:
-                return self.ledger_bridge.live_blockers(books, require_reconciled=False)
+                if pair is not None:
+                    return self.ledger_bridge.live_blockers(pair, require_reconciled=False)
+                blockers = self.ledger_bridge.live_blockers(books, require_reconciled=False)
+                if not blockers:
+                    return []
+                available = [b for b in books if not self.ledger_bridge.live_blockers((b,), require_reconciled=False)]
+                return [] if any(live.valid_pair((a, b), "LIVE") for a in available for b in available) else blockers
             return self.ledger_bridge.live_blockers(books)
         except Exception:
             return ['ledger_unavailable']
@@ -2244,13 +2271,22 @@ class PilotEngine:
         audit_cnt = self.audit_store.count_attempts()
         grant = None
         enable_policy = None
+        candidates = ()
         if (patch.get('mode') == 'live' or patch.get('live_enabled') is True) and is_pilot_env_live_allowed(self._env):
             blockers = self.ledger_blockers()
             if blockers:
                 raise PilotPreconditionError('precondition_failed', 'Ledger nie je pripravený', reasons=blockers)
             try:
                 enable_policy = self.store.get_config().pilot_policy
-                if enable_policy != PILOT_POLICY_V2:
+                if enable_policy == PILOT_POLICY_V2:
+                    # The UI status can be cached. Probe again here, before taking any writer lock.
+                    try:
+                        candidates = self.pilot_ready_pairs(self._exec_client.health())
+                    except Exception:
+                        candidates = ()
+                    if not candidates:
+                        raise PilotPreconditionError("precondition_failed", reasons=["insufficient_live_books"])
+                else:
                     grant = self._micro_grant()
             except PilotConflictError as exc:
                 raise PilotPreconditionError("precondition_failed", reasons=[exc.code]) from None
@@ -2260,7 +2296,7 @@ class PilotEngine:
             def check_finance():
                 try:
                     if enable_policy == PILOT_POLICY_V2:
-                        check_pilot_enable_tx(self.ledger_bridge, db, self.store)
+                        return check_pilot_enable_tx(self.ledger_bridge, db, self.store, candidates=candidates)
                     else:
                         self.ledger_bridge.check_enable_tx(db, self.store, grant)
                 except Exception as exc:
@@ -4758,7 +4794,8 @@ class PilotEngine:
                         with self.store._sync_transaction(guard=True):
                             grant.check_tx(self.ledger_bridge, db, self.store, current_balances(), policy,
                                 "LEG1" if book1 in stakes else "LEG2", claimed=lease is not None)
-                    if self.ledger_blockers():
+                    blockers = self.ledger_blockers(pair=pair) if pilot_v2 else self.ledger_blockers()
+                    if blockers:
                         return False
                     # A manual ticket can appear after state-machine admission.
                     tickets = self.ledger_bridge.open_positions(pair)

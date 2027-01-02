@@ -97,7 +97,8 @@ const VNC_LOOPBACK_RE = /^vnc:\/\/(127\.0\.0\.1|localhost)(?::([1-9][0-9]{0,4}))
 
 const BLOCKER_LABELS_SK = Object.freeze({
   master_env_disabled: "Živý režim je uzamknutý konfiguráciou servera (master env vypnuté).",
-  exec_broker_live_disabled: "Izolovaný exec-broker má PHASE_B_LIVE_EXECUTION=0 — najprv odomkni exec-broker (Test DRY-RUN funguje).",
+  exec_broker_live_disabled: "Exec broker nepotvrdil pripravenosť na LIVE. Skontroluj režim, zdroje, náklady a overenie tiketov.",
+  insufficient_live_books: "Pre LIVE zatiaľ nie je pripravená žiadna dvojica kancelárií.",
   exec_broker_unavailable: "Izolovaný exec-broker (surebet-exec) momentálne nebeží.",
   browser_close_unconfirmed: "Ukončenie prehliadača nie je potvrdené.",
   halted: "Mikro-pilot je zastavený bezpečnostným spínačom — najprv potvrď zastavenie.",
@@ -1732,6 +1733,7 @@ export function normalizePilotStatus(raw) {
     execBrokerLiveAllowed: data.exec_broker_live_allowed === true,
     canEnableLive,
     enableLiveBlockers,
+    pilotLivePairs: Array.isArray(data.pilot_live_pairs) ? data.pilot_live_pairs : [],
     vncActiveBookmaker,
     sessions,
     lastSkip,
@@ -1759,7 +1761,17 @@ export function evaluateLiveToggleGate(statusModel) {
   if (statusModel.incompletePolicy) addBlocker("incomplete_policy");
   if (statusModel.pilotPolicy?.unknown) addBlocker("unknown_pilot_policy");
   const enabled = statusModel.enabledBooks || PILOT_BOOKS;
-  for (const bk of enabled) {
+  const v2 = statusModel.pilotPolicy?.isV2;
+  const readyPair = v2 && statusModel.pilotLivePairs?.find(pair =>
+    Array.isArray(pair) && pair.length === 2 && pair[0] !== pair[1] && pair.every(b => {
+      const session = statusModel.sessions?.[b];
+      return enabled.includes(b) && session?.loggedIn && !session.accessStopped
+        && !session.manualVncRequired && !session.sessionStale;
+    }));
+  if (v2 && (!readyPair || statusModel.canEnableLive !== true || !statusModel.execBrokerLiveAllowed)) {
+    addBlocker("insufficient_live_books");
+  }
+  for (const bk of readyPair || enabled) {
     if (statusModel.sessions?.[bk]?.manualVncRequired) addBlocker(`session_${bk}_manual_vnc_required`);
     if (!statusModel.sessions?.[bk]?.loggedIn) addBlocker(`session_${bk}_not_logged_in`);
     if (statusModel.sessions?.[bk]?.sessionStale) addBlocker(`session_${bk}_stale`);

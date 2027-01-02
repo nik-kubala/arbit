@@ -1018,6 +1018,21 @@ class PilotRoutesTest(unittest.TestCase):
                 # Verify no bridge actions occurred during any denied request
                 self.assertEqual(bridge.calls, [])
 
+    def test_v2_status_preserves_unrelated_stop_but_requires_one_fresh_costed_pair(self):
+        now = time.time()
+        sessions = {b: dict(status="logged_in", logged_in=True, healthy=True, last_checked_at=now)
+                    for b in ("FortunaSK", "NikeSK")}
+        raw = dict(pilot_policy="pilot_policy/v2", master_env_live_allowed=True, sessions=sessions,
+                   enabled_books=["FortunaSK", "NikeSK", "Tipos"], pilot_live_pairs=[["FortunaSK", "NikeSK"]])
+        def status():
+            return _normalize_status_response(raw, now_ts=now, access_check=lambda b: b == "Tipos")
+        self.assertTrue(status()["can_enable_live"])
+        self.assertTrue(status()["sessions"]["Tipos"]["access_stopped"])
+        raw["pilot_live_pairs"] = [["FortunaSK", "Tipos"]]
+        self.assertFalse(status()["can_enable_live"])
+        raw.pop("pilot_live_pairs")
+        self.assertFalse(status()["can_enable_live"])
+
     def test_policy_switch_projects_effective_limits_without_changing_legacy_or_arming(self):
         with _tmp_dir() as tmp:
             root = Path(tmp).resolve()

@@ -44,6 +44,19 @@ def valid_pair(pair, mode):
             and (mode != 'DRY_RUN' or pair in PILOT_DRY_PAIRS))
 
 
+def pilot_pairs_from_wire(rows):
+    """Ordered broker capabilities. A partial or contradictory report grants nothing."""
+    if type(rows) is not list or len(rows) > len(LIVE_CAPABILITIES) ** 2:
+        return ()
+    pairs = []
+    for row in rows:
+        if (type(row) is not list or not all(type(b) is str for b in row)
+                or not valid_pair(row, "LIVE") or tuple(row) in pairs):
+            return ()
+        pairs.append(tuple(row))
+    return tuple(pairs)
+
+
 def default_policy():
     return dict(min_roi_bp=100, global_eur=400, books={
         b: dict(enabled=b in ('FortunaSK', 'NikeSK'), daily=5, max_eur=25, exposure_eur=125)

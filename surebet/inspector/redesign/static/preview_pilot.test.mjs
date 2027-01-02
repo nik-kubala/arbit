@@ -1118,6 +1118,27 @@ describe("Offline reliability: status, audit list & image decoding", () => {
     };
   }
 
+  it("only offers v2 LIVE with a fresh pair confirmed by the broker and API", () => {
+    const data = registryStatus();
+    data.pilot_policy = "pilot_policy/v2";
+    data.exec_broker_live_allowed = true;
+    data.can_enable_live = true;
+    data.sk_books = [...data.live_books, "DemoSK"];
+    data.live_books = data.enabled_books = [...data.sk_books];
+    data.live_policy.books.DemoSK = {enabled: true, daily: 3, max_eur: 20, exposure_eur: 125};
+    data.sessions.DemoSK = {access_stopped: true, logged_in: false};
+    const gate = () => evaluateLiveToggleGate(normalizePilotStatus(data)).allowed;
+    data.pilot_live_pairs = [["MonacoBetSK", "Synottip"]];
+    assert.equal(gate(), true);
+    data.pilot_live_pairs = [["MonacoBetSK", "DemoSK"]];
+    assert.equal(gate(), false);
+    delete data.pilot_live_pairs;
+    assert.equal(gate(), false);
+    data.pilot_live_pairs = [["MonacoBetSK", "Synottip"]];
+    data.sessions.Synottip.session_stale = true;
+    assert.equal(gate(), false);
+  });
+
   it("blocks missing, partial and inconsistent LIVE limits instead of showing the legacy pair", () => {
     for (const corrupt of [
       data => delete data.live_policy,
@@ -3536,6 +3557,9 @@ describe("Pilot policy v2 UI & standalone config switching", () => {
         nike: { status: "logged_in", logged_in: true, balance_display: "310,00 €" },
       }),
       pilot_policy: PILOT_POLICY_LEGACY_V1,
+      pilot_live_pairs: [["FortunaSK", "NikeSK"]],
+      exec_broker_live_allowed: true,
+      can_enable_live: true,
     };
     let configMode = "normal";
     let resolveSlowPolicy = null;
