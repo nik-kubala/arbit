@@ -1,0 +1,237 @@
+"""Offline Lane A → pilot v2: the scanned candidate never grants publication."""
+from __future__ import annotations
+
+import unittest
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from ..ingestion import contract
+from ..match_store import EvidenceSnapshot
+from . import arb
+from .devsource import _totals
+from .hub import Endpoint, Hub
+from .revalidator import ArbRevalidator
+from .tests import _Clock
+
+
+class PilotDispatchV2(unittest.TestCase):
+    def setUp(self):
+        self.clock = _Clock(1_800_000_000.0)
+        self.endpoint = Endpoint("offline", "synthetic")
+        self.hub = Hub([self.endpoint], {}, self.clock, min_free_mb=0)
+        self.addCleanup(self.hub.close)
+        self.rev = ArbRevalidator(self.hub, clock=self.clock, auto_enabled=False)
+        self.addCleanup(self.rev.close)
+        self.search = arb.ArbSearch(self.hub, self.clock, revalidator=self.rev)
+        self.search.running = self.search._hub_computing = True
+        self.search.params["stake"] = 100.0
+        self.search._begin_run(self.search.profiles.snapshot(), self.clock())
+        self.lane = self.search.lanes["A"]
+        self.evidence = self.enterContext(patch.object(
+            arb, "evidence_snapshot", return_value=EvidenceSnapshot(self.clock(), True, (), frozenset())))
+        self.seq = {}
+        self.order, self.locked, self.snapshots = [], [], []
+        self.dispatcher = self.search.pilot_dispatcher = SimpleNamespace(
+            pilot_v2_enabled=self.enabled, notify_opportunities=self.notify)
+        self.rev.trigger = lambda *a, **kw: self.order.append("trigger")
+
+    def enabled(self):
+        self.locked.append(self.search._lock.locked())
+        return True
+
+    def notify(self, opps, *, snapshot_seq, is_current):
+        self.locked.append(self.search._lock.locked())
+        self.order.append("snapshot")
+        self.snapshots.append((opps, snapshot_seq, is_current))
+
+    def push(self, i, fx=None):
+        book = ("FortunaSK", "Tipos")[i]
+        self.endpoint.listed.add((book, "prematch"))
+        prev = self.seq.get(i, 0)
+        batch = contract.Batch(
+            book, "prematch", "test", prev + 1, contract.DELTA if prev else contract.SNAPSHOT,
+            self.clock(), contract.Health(True, "ok", ttl=600), after=prev or None,
+            fixtures=(fx,) if fx else (), removed=() if fx else (f"f{i}",))
+        self.assertEqual(self.hub.push(book, batch.source, contract.to_json(batch)).status, "applied")
+        self.seq[i] = prev + 1
+
+    def scan(self, *, provisional=False, price=2.10):
+        now = self.clock()
+        for i in range(2):
+            market = replace(_totals(2.5, 1.8 if i else price, price if i else 1.8),
+                             type_id="unknown", observed_at=now - 3, confirmed_at=now - 3)
+            fx = contract.Fixture(f"f{i}", "Alfa FC - Beta United", "soccer", now, 300.0, (market,),
+                                  sport="soccer", home="Alfa FC", away="Beta United", start=now + 400,
+                                  competition="Liga", refs={} if provisional else {"sportradar": "999"})
+            if not i:
+                self.fx = fx
+            self.push(i, fx)
+        self.search._lane_run(self.lane, self.search._input(), None, self.search.compare.run["id"])
+        self.row, = self.lane.opps.values()
+        self.key = self.row["key"]
+
+    def claim(self):
+        opps, _, current = self.snapshots[-1]
+        return bool(opps) and current(self.key)
+
+    def test_initial_handoff_before_trigger_without_publication(self):
+        self.scan(provisional=True)
+        self.assertEqual(self.order, ["snapshot", "trigger"])
+        self.assertTrue(self.locked and not any(self.locked))
+        (view,), seq, current = self.snapshots[0]
+        self.assertEqual(seq, 1)
+        self.assertEqual(view["pilot_policy"], "pilot_policy/v2")
+        self.assertEqual(view["match_confidence"], self.row["match_confidence"])
+        self.assertTrue(view["identity_provisional"])
+        self.assertEqual(view["settlement_status"], "unknown")
+        self.assertFalse(view["publication_verified"] or view["actionable"])
+        self.assertEqual(view["revalidation"]["status"], "detected")
+        for leg in view["legs"]:
+            self.assertEqual((leg["price"], leg["source"], leg["observed_at"]),
+                             (2.10, "prematch", self.clock() - 3))
+            self.assertIsNone(leg.get("confirmed_at"))
+        self.assertTrue(current(self.key))
+        self.assertFalse(current("other"))
+        view["match_confidence"]["score"] = 0
+        self.assertGreaterEqual(self.row["match_confidence"]["score"], 60)
+        for ordinary in (self.row, *self.lane.view(True)):
+            self.assertNotIn("pilot_policy", ordinary)
+            self.assertFalse(ordinary["publication_verified"])
+
+    def test_no_quote_age_gate_but_start_is_exclusive(self):
+        self.scan(price=2.02)
+        self.clock.t += 301
+        self.assertTrue(self.claim())
+        self.clock.t = self.fx.start - 0.01
+        self.assertTrue(self.claim())
+        self.clock.t = self.fx.start
+        self.assertFalse(self.claim())
+
+    def test_score_roi_and_veto_boundaries(self):
+        self.scan(provisional=True, price=2.02)
+        self.row["match_confidence"]["score"] = 60
+        self.search._notify_pilot_dispatcher()
+        self.assertTrue(self.claim())
+        for change in ({"match_confidence": {"score": 59}}, {"match_confidence": {"score": True}},
+                       {"profit": 0.999}, {"settlement_status": "incompatible"},
+                       {"settlement": "incompatible"}, {"identity_conflict": True},
+                       {"operator_blocked": True}, {"identity_blocked": True},
+                       {"identity_status": "revoked"}, {"klass": "conflict"},
+                       {"end_cause": "operator_incorrect_match"}, {"live": True}):
+            with self.subTest(change=change), patch.dict(self.row, change):
+                self.search._notify_pilot_dispatcher()
+                self.assertFalse(self.claim())
+
+    def test_refreshing_is_not_a_veto_but_invalidation_is(self):
+        self.scan()
+        with patch.object(self.rev, "state_for", return_value={"status": "refreshing"}):
+            self.assertTrue(self.claim())
+        with patch.object(self.rev, "state_for", return_value={"status": "invalidated"}):
+            self.assertFalse(self.claim())
+
+    def test_change_in_lane_or_withdrawal_revokes_old_claim(self):
+        self.scan()
+        _, _, original = self.snapshots[-1]
+        self.assertTrue(original(self.key))
+        for change in ({"source": "other"}, {"selection_id": "other"}, {"price": 2.15},
+                       {"observed_at": self.clock()}, {"native_role": "other"}):
+            with self.subTest(change=change), patch.dict(self.row["legs"][0], change):
+                self.assertFalse(original(self.key))
+        with patch.dict(self.row["match_confidence"], score=75):
+            self.assertFalse(original(self.key))
+        with patch.dict(self.row, state="invalid"):
+            self.search._notify_pilot_dispatcher()
+            self.assertEqual(self.snapshots[-1][0], [])
+        self.search._notify_pilot_dispatcher()
+        self.assertFalse(original(self.key))
+        self.assertTrue(self.claim())
+        self.search._worker_id += 1
+        self.assertFalse(self.claim())
+
+    def test_current_native_offer_and_continuity_outside_enclosing_snapshot(self):
+        self.scan()
+        market, = self.fx.markets
+        over, under = market.selections
+        with self.hub.snapshot(self.clock()):
+            self.assertTrue(self.claim())
+            for fx in (replace(self.fx, markets=()),
+                       *(replace(self.fx, markets=(m,)) for m in (
+                           replace(market, status=contract.SUSPENDED),
+                           replace(market, semantics=replace(market.semantics, line=3.5)),
+                           replace(market, selections=(replace(over, price=1.80), under)),
+                           replace(market, selections=(replace(over, status=contract.SUSPENDED), under)),
+                           replace(market, selections=(replace(over, id="other"), under))))):
+                self.push(0, fx)
+                self.assertFalse(self.claim())
+                self.push(0, self.fx)
+                self.assertTrue(self.claim())
+            self.push(0)
+            self.push(0, self.fx)
+            self.assertFalse(self.claim())
+
+    def test_header_changes_break_continuity_until_new_scan(self):
+        for change in ({"identity_conflict": True}, {"live": True}, {"home": "Other"}):
+            with self.subTest(change=change):
+                self.scan()
+                self.assertTrue(self.claim())
+                self.push(0, replace(self.fx, **change))
+                self.assertFalse(self.claim())
+                self.push(0, self.fx)
+                self.assertFalse(self.claim())
+
+    def test_new_registry_veto(self):
+        self.scan(provisional=True)
+        self.assertTrue(self.claim())
+        self.evidence.return_value = EvidenceSnapshot(self.clock(), True, (), frozenset({"FortunaSK:f0|Tipos:f1"}))
+        self.assertFalse(self.claim())
+
+    def test_veto_during_native_read_and_unavailable_source_fail_closed(self):
+        self.scan()
+        self.assertTrue(self.claim())
+
+        def revoke(*args):
+            self.evidence.return_value = EvidenceSnapshot(
+                self.clock(), True, (), frozenset({"FortunaSK:f0|Tipos:f1"}))
+            return {}
+
+        with patch.object(self.hub, "_available", revoke):
+            self.assertFalse(self.claim())
+        self.evidence.return_value = EvidenceSnapshot(self.clock(), True, (), frozenset())
+        with patch.object(self.hub, "_available", side_effect=OSError), \
+                self.assertLogs("surebet.inspector", "WARNING"):
+            self.assertFalse(self.claim())
+
+    def test_prior_episode_result_cannot_label_new_detection(self):
+        self.scan()
+        prior = {"status": "invalidated", "episode_since": self.clock() - 10}
+        with patch.object(self.rev, "state_for", return_value=prior):
+            self.search._notify_pilot_dispatcher()
+            self.assertTrue(self.claim())
+            view, = self.snapshots[-1][0]
+            self.assertEqual(view["revalidation"]["status"], "detected")
+
+    def test_policy_error_withdraws_instead_of_falling_back(self):
+        self.scan()
+        _, _, original = self.snapshots[-1]
+        self.assertTrue(original(self.key))
+        self.dispatcher.pilot_v2_enabled = lambda: 1 / 0
+        with self.assertLogs("surebet.inspector", "WARNING"):
+            self.search._notify_pilot_dispatcher()
+            self.assertFalse(original(self.key))
+        self.assertEqual(self.snapshots[-1][0], [])
+
+    def test_legacy_dispatcher_waits_for_trigger(self):
+        del self.dispatcher.pilot_v2_enabled
+        self.scan()
+        self.assertEqual(self.order, ["trigger", "snapshot"])
+        self.assertNotIn("pilot_policy", self.snapshots[0][0][0])
+        self.assertFalse(self.claim())
+        self.dispatcher.pilot_v2_enabled = lambda: False
+        self.search._notify_pilot_dispatcher()
+        self.assertNotIn("pilot_policy", self.snapshots[-1][0][0])
+        self.assertFalse(self.claim())
+
+
+if __name__ == "__main__":
+    unittest.main()

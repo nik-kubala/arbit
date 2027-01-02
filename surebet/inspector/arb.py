@@ -2256,43 +2256,175 @@ class ArbSearch:
         if callable(add_listener):
             add_listener(self._on_hub_change)
 
-    def _notify_pilot_dispatcher(self) -> None:
-        """Ne-blokujúco odovzdá aktuálne príležitosti dráhy A mikro-pilot dispečeru (mimo _lock)."""
+    @staticmethod
+    def _pilot_v2_enabled(disp) -> bool | None:
+        """Policy reads may do I/O. Only an absent method defaults to legacy."""
+        try:
+            enabled = getattr(disp, "pilot_v2_enabled", _MISSING)
+            value = False if enabled is _MISSING else enabled()
+            return value if type(value) is bool else None
+        except Exception as exc:
+            log.warning("Pilot policy unavailable: %s", type(exc).__name__)
+            return None
+
+    @staticmethod
+    def _pilot_candidate_status(row, rv):
+        # A previous episode's result is never evidence for this one.
+        if (rv.get("episode_since") not in (None, row["active_since"])
+                or rv.get("fingerprint") and not _proof_matches(row, rv)):
+            return "detected"
+        return rv.get("status")
+
+    @staticmethod
+    def _pilot_candidate(row, active, status, now):
+        """Lane A detection only. Never use a publication deadline as quote age for v2."""
+        score = _num((row.get("match_confidence") or {}).get("score"))
+        event = row.get("event") or {}
+        if (not active or row.get("state") != "active" or row.get("end_cause")
+                or row.get("live") is not False or event.get("live") is not False
+                or row.get("identity_conflict") or event.get("identity_conflict")
+                or row.get("operator_blocked") or row.get("identity_blocked")
+                or row.get("identity_status") not in (None, "verified", "provisional", "diagnostic")
+                or row.get("klass") not in ("confirmed", "provisional")
+                or status not in ("detected", "refreshing", "estimated", "confirmed")
+                or score is None or not 60 <= score <= 100 or (_num(row.get("profit")) or 0) < 1
+                or row.get("settlement") == "incompatible" or row.get("settlement_status") == "incompatible"
+                or not 0 < (_num(row.get("active_since")) or 0) <= now < (_num(event.get("start")) or 0)
+                or len(row["legs"]) != 2 or len(active[0].legs) != 2):
+            return False
+        sb, _, native = active
+        if (row.get("identity_provisional") is not (native is not None)
+                or row.get("identity_verified") is not (native is None)
+                or sb.key != row["key"] or sb.market != row["market"] or sb.profit_pct < 1):
+            return False
+        for leg, scanned in zip(row["legs"], sb.legs):
+            fields = native_fields(scanned)
+            if (not fields or scanned.quote.continuity is None
+                    or any(leg.get(k) != fields[k] for k in ("source", "fixture", "market_id", "selection_id"))
+                    or (leg["bookmaker"], leg["price"], leg["outcome"]) != (
+                        scanned.bookmaker, scanned.price, scanned.outcome)
+                    or not 0 < (_num(leg.get("observed_at")) or 0) <= now < (_num(leg.get("native_start")) or 0)):
+                return False
+        return True
+
+    def _pilot_candidate_current(self, lane, view, active, until):
+        """Read only the native targets and rivals, even inside an older Hub snapshot."""
+        evidence = evidence_snapshot(now=self._clock())
+        if not evidence.available:
+            return None
+        cleared = set()
+
+        def identity(scanned, lanes, now, **kwargs):
+            return self._alert_identity(scanned, lane, lanes, evidence, cleared, now, **kwargs)
+
+        snap = self._alert_snapshot(view["legs"], until, active, identity)
+        if snap is None:
+            return None
+        sb, _, native = active
+        members = native if native is not None else sb.event.identity_proof.native
+        deadline = view["event"]["start"]
+        for leg, scanned in zip(view["legs"], sb.legs, strict=True):
+            bk, fid, mid, sid = _leg_key(leg, "fixture")
+            hit = snap.current(bk, leg["source"], fid, mid)
+            if (not hit or hit[2] != scanned.quote.continuity
+                    or not leg.get("family") or self.hub.family(bk)["family"] != leg["family"]):
+                return None
+            fx = hit[0]
+            head = bridge.native_event(fx, bk, leg["source"])
+            if (fx.live or fx.identity_conflict or bridge._fixture_reason(fx, snap.now)
+                    or head is None or head.identity_conflict or head.id not in members
+                    or confidence.header_key(head) != confidence.header_key(members[head.id])
+                    or head.esport_game != members[head.id].esport_game or fx.start != leg["native_start"]):
+                return None
+            # Keep source health, semantic uniqueness, suspension and single-bet
+            # restrictions. Only the market's quote age is irrelevant to v2.
+            markets = [m for m, _, why, _ in bridge._decide(fx, snap.now)
+                       if m.id == mid and why in (None, "stale")]
+            if len(markets) != 1:
+                return None
+            market, = markets
+            selections = [s for s in market.selections if s.id == sid]
+            if (market.type_id != leg.get("type_id") or _sem_dict(market.semantics) != leg.get("semantics")
+                    or market.extra.get("dc_1x2_contradiction") or len(selections) != 1):
+                return None
+            sel, = selections
+            if (not sel.offered or selection_min_multiple(sel) > 1 or sel.price != leg["price"]
+                    or not sel.role or sel.role != leg["native_role"]
+                    or (fx.name, market.name, sel.name) != (
+                        leg["event_name"], leg["market_name"], leg["selection_name"])):
+                return None
+            deadline = min(deadline, fx.start, hit[1] if hit[1] is not None else math.inf)
+        # A pair may have been vetoed during Fleet I/O. A changed registry
+        # also invalidates the diagnostic rating until the next scan.
+        if (evidence_snapshot(now=self._clock()).revision != evidence.revision
+                or native is not None and evidence.revision != lane._diagnostic_revision):
+            return None
+        return snap, identity, deadline
+
+    def _notify_pilot_dispatcher(self, *, before_revalidation=False) -> bool:
+        """Return False only when the scan should defer the legacy notification."""
         disp = getattr(self, "pilot_dispatcher", None)
         if disp is None:
-            return
+            return True
+        v2 = self._pilot_v2_enabled(disp)
+        if before_revalidation and v2 is False:
+            return False
         try:
             with self._lock:
+                if self.pilot_dispatcher is not disp:
+                    return True
                 lane = self.lanes.get("A")
                 self._pilot_snapshot_seq = getattr(self, "_pilot_snapshot_seq", 0) + 1
                 seq = self._pilot_snapshot_seq
-                opps = (lane.view(True, history_ctx={}, pilot_only=True)
-                        if lane and self.running and not self._archive_ram_blocked() else [])
-                owners = {o["key"]: (o, _opp_fingerprint(lane.opps[o["key"]])) for o in opps}
-                previous = getattr(self, "_pilot_present", {})
-                present = self._pilot_present = {
-                    o["key"]: previous.get(o["key"], seq) for o in opps
-                    if (o.get("revalidation") or {}).get("pilot") is True}
                 revalidator = self.revalidator
                 worker = getattr(self, "_worker_id", 0)
+                run = self._current_run_id_locked()
                 dispatched_at = float(self._clock())
+                opps, scanned = [], {}
+                if lane and self.running and not self._archive_ram_blocked():
+                    if v2 is False:
+                        opps = lane.view(True, history_ctx={}, pilot_only=True)
+                    elif v2 and revalidator is not None and not self._worker_stopping:
+                        for key, active in lane._active.items():
+                            row = lane.opps[key]
+                            status = self._pilot_candidate_status(row, revalidator.state_for(key))
+                            if not self._pilot_candidate(row, active, status, dispatched_at):
+                                continue
+                            scanned[key] = active
+                            view = _clone_opp(row)
+                            view.update(pilot_policy="pilot_policy/v2", group_key=_history_group_key(row),
+                                        actionable=False, publication_verified=False, allocation=None,
+                                        confirmed_at=None, revalidation={"status": status})
+                            opps.append(view)
+                owners = {o["key"]: (o, _opp_fingerprint(lane.opps[o["key"]])) for o in opps}
+                previous = getattr(self, "_pilot_present", {}) if getattr(self, "_pilot_v2", False) is v2 else {}
+                self._pilot_v2 = v2
+                present = self._pilot_present = {
+                    o["key"]: previous.get(o["key"], seq) for o in opps
+                    if v2 or (o.get("revalidation") or {}).get("pilot") is True}
                 for o in opps:
                     o["pilot_dispatched_at"] = dispatched_at
 
-            def is_current(key):
+            def check_current(key):
                 # Read native offers outside the search lock, then fence manual replacements.
                 from ..execution.pilot_settlement import publication_scope
-                if (key not in present or
-                        not revalidator.pilot_still_current(owners[key][0]["revalidation"]["legs"], self._clock())):
+                if key not in present or self._pilot_v2_enabled(disp) is not v2:
                     return False
-                with self._lock:
-                    if (not self.running or self.pilot_dispatcher is not disp
+                view, fingerprint = owners[key]
+                if v2:
+                    until = time.monotonic() + 1.0
+                    current = self._pilot_candidate_current(lane, view, scanned[key], until)
+                    if not current:
+                        return False
+                elif not revalidator.pilot_still_current(view["revalidation"]["legs"], self._clock()):
+                    return False
+                with (_alert_lock(self._lock, until) if v2 else self._lock) as acquired:
+                    if (not acquired or not self.running or self.pilot_dispatcher is not disp
                             or self._pilot_present.get(key) != present[key]
                             or getattr(self, "_worker_id", 0) != worker
                             or self.lanes.get("A") is not lane or self.revalidator is not revalidator
                             or self._archive_ram_blocked()):
                         return False
-                    view, fingerprint = owners[key]
                     row = lane.opps.get(key)
                     if (not row or row["state"] != "active"
                             or row.get("active_since") != view.get("active_since") or row.get("live")
@@ -2305,6 +2437,20 @@ class ArbSearch:
                     # A forced revalidation can revoke a proof without publishing a new snapshot.
                     if revalidator is None:
                         return False
+                    if v2:
+                        active = lane._active.get(key)
+                        snap, identity, deadline = current
+                        if (not active or self._worker_stopping or self._current_run_id_locked() != run
+                                or any(row.get(k) != view.get(k) for k in ("legs", "match_confidence", "profit"))
+                                or any(a.quote.continuity != b.quote.continuity
+                                       for a, b in zip(active[0].legs, scanned[key][0].legs, strict=True))
+                                or not self._alert_snapshot_current(snap, until, active, identity, wait=True)):
+                            return False
+                        status = self._pilot_candidate_status(row, revalidator.state_for(key))
+                        now = self._clock()
+                        return (now < deadline and time.monotonic() < until
+                                and self._alert_heartbeats_current(snap.avail, now)
+                                and self._pilot_candidate(row, active, status, now))
                     rv = revalidator.state_for(key)
                     prior = view["revalidation"]
                     if (rv["status"] in ("refreshing", "invalidated")
@@ -2318,9 +2464,24 @@ class ArbSearch:
                         return lane._estimated_live(row, rv, running=True, row_now=now)
                     return lane._current_proof(row, rv, rv.get("allocation"), now=now)
 
+            def is_current(key):
+                try:
+                    return check_current(key)
+                except Exception as exc:
+                    log.warning("Pilot snapshot unavailable: %s", type(exc).__name__)
+                    return False
+
+            if v2:
+                # The dispatcher's copy must not share mutable evidence with the fence.
+                opps = [_clone_opp(o) for o in opps]
+                for o in opps:
+                    o["stake"] = None
+                    for leg in o["legs"]:
+                        leg["stake"] = None
             disp.notify_opportunities(opps, snapshot_seq=seq, is_current=is_current)
         except Exception as exc:  # noqa: BLE001
             log.warning("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)
+        return True
 
     @staticmethod
     def _alert_streams(store, bk, targets, now):
@@ -3741,6 +3902,7 @@ class ArbSearch:
             return check, None, metrics
         if rows:
             self._archive_write(rows)
+        notified = lane.key == "A" and self._notify_pilot_dispatcher(before_revalidation=True)
         # Až po prvom commite histórie spusti revalidácie (#3 ordering).
         if lane.key == "A" and self.revalidator is not None:
             # Auto and manual share the publication record. Never opt it into pilot refresh.
@@ -3780,7 +3942,8 @@ class ArbSearch:
         with self._stats_lock:
             self.compare.processed(lane.key, inp, summary, metrics, active, comp.counts, run_id)
         if lane.key == "A":
-            self._notify_pilot_dispatcher()
+            if not notified:
+                self._notify_pilot_dispatcher()
             self._route_tipsport_review(comp, inp)
         return check, summary, metrics
 
