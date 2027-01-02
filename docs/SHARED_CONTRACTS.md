@@ -32,8 +32,10 @@
   kontrola žurnálu, oboch nôh, dokladov a uzavretej knihy s nulovou expozíciou ju môže uzavrieť
   bez zapnutia režimu. Pri páde pred PLAN vyžaduje `resolve_pre_dispatch_crash` záznam
   `admission_witnesses` z pôvodného žurnálu. Jeho UUID a poradové číslo viaže `one_shot_consumed`
-  na rezerváciu; musí sedieť aj pokus, odtlačok, dvojica a udalosť knihy. Staré rezervácie bez
-  tohto záznamu nemožno uzavrieť iba na základe prázdneho žurnálu.
+  na rezerváciu; musí sedieť aj pokus, odtlačok, dvojica a udalosť knihy. Pred PLAN je
+  `journal_seq` v uzavretí poradové číslo z `admission_witnesses`, čo označuje `journal_source`
+  v udalosti `crash_reconciled`. Po PLAN odkazuje na posledný prechod v `journal_entries`.
+  Staré rezervácie bez tohto záznamu nemožno uzavrieť iba na základe prázdneho žurnálu.
   Ak ostal len PLAN, operátor po overení absencie zámerov a pohybov
   výslovne zaznamená `ExecutionStateMachine.abort` a až potom volá `resolve_pre_dispatch_crash`.
   Pri potvrdenom storne bez zámeru druhej nohy musí `resolve_dispatch_crash` overiť aj

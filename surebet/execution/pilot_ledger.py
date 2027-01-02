@@ -55,7 +55,7 @@ from ..inspector.redesign.bettracker_receipts import effective_decisions, has_pe
 from ..inspector.redesign.bettracker_views import submission_conflict, submission_rows
 from ..inspector.redesign.bettracker_store import BetError, _BOOK_ALIASES, _json
 from .journal import BalanceDeltaInsufficientError, ExecutionJournal, ExecutionState, StornoConfirmationError
-from .pilot_contracts import LIVE_CAPABILITIES, PilotAnomalyCode, PilotConflictError, permits_leg
+from .pilot_contracts import LIVE_CAPABILITIES, PilotAnomalyCode, PilotConflictError, permits_leg, sanitize_pilot_payload
 from .pilot_store import OneShotReservation, OverfillIncident, PilotStore, SyncProof
 from .policy import bratislava_day_bounds
 from .storno import STORNO_MATRIX, canonical_bookmaker, get_storno_rule
@@ -1028,7 +1028,8 @@ class PilotLedgerBridge:
             raise PilotLedgerError("availability_unknown", "availability_unknown")
         binding = hashlib.sha256(_json([proof, fees_cents]).encode()).hexdigest()
         if grant is not None:
-            if (journal is None or grant.approval != proof or grant.attempt_id != attempt_id or execution_id != "pilot-" + attempt_id
+            if (journal is None or grant.approval != proof or grant.attempt_id != attempt_id
+                    or execution_id != "pilot-" + attempt_id or sanitize_pilot_payload(attempt_id) != attempt_id
                     or fees_cents != grant.costs or admission["pair"] != pair or admission["mode"] != "LIVE"
                     or admission["attempt_id"] != attempt_id or admission["execution_id"] != execution_id
                     or admission["unverified_pilot_override"] or not admission["require_mode_armed"]):
@@ -1037,17 +1038,17 @@ class PilotLedgerBridge:
         with self.submission_snapshot() as db, ExitStack() as locks:
             evidence = {}
             if grant is not None:
-                # Autocommit BEFORE taking the pilot writer. An empty replacement
-                # journal or a witness from an earlier failed admission cannot match.
+                # Acquire writers in BT → journal → pilot order. The journal
+                # commits first, after admission checks and before pilot COMMIT.
                 conn = journal.connection
+                if conn.in_transaction:
+                    raise PilotConflictError("approval_mismatch")
+                conn.execute("BEGIN IMMEDIATE")
+                locks.callback(conn.rollback)
                 head = db.execute("SELECT seq,event_id FROM events ORDER BY seq DESC LIMIT 1").fetchone()
-                if conn.in_transaction or not head or conn.execute(
+                if not head or conn.execute(
                         "SELECT 1 FROM executions WHERE execution_id=?", (execution_id,)).fetchone():
                     raise PilotConflictError("approval_mismatch")
-                witness = str(uuid.uuid4())
-                seq = conn.execute("INSERT INTO admission_witnesses VALUES(NULL,?,?,?,?,?,?,?)",
-                                   (execution_id, witness, binding, *pair, *head)).lastrowid
-                evidence = {"witness_id": witness, "witness_seq": seq}
             locks.enter_context(store._sync_transaction())
             now_us = self._now_us()
             now = now_us / 1_000_000
@@ -1079,7 +1080,14 @@ class PilotLedgerBridge:
             receipt = OneShotReservation(attempt_id, proof["approval_id"], proof["one_shot_token_digest"], reserved_at)
             store._conn.execute("INSERT INTO pilot_finance_v1_reservations VALUES(?,?,?,?,?)",
                                 (attempt_id, receipt.approval_id, receipt.one_shot_token_digest, reserved_at, binding))
+            if grant is not None:
+                witness = str(uuid.uuid4())
+                seq = conn.execute("INSERT INTO admission_witnesses VALUES(NULL,?,?,?,?,?,?,?)",
+                                   (execution_id, witness, binding, *pair, *head)).lastrowid
+                evidence = {"witness_id": witness, "witness_seq": seq}
             store._append_event_tx("one_shot_consumed", reserved_at, evidence)
+            if grant is not None:
+                conn.commit()
             return receipt
 
     @staticmethod
@@ -1228,11 +1236,14 @@ class PilotLedgerBridge:
                         seq = self._verify_dispatch_tx(db, store, journal, barrier, now)
                     else:
                         row = store._pre_dispatch_attempt_tx(barrier, now)
+                        if store.overfill_incidents() or self._submit_audit_tx(store, row["attempt_id"]):
+                            raise PilotConflictError("crash_barrier_open")
                         if journal.connection.execute("SELECT 1 FROM executions WHERE execution_id=?",
                                                       (row["execution_id"],)).fetchone():
                             seq = self._verify_abort_tx(db, journal, row, now)
+                            self._verify_admission_tx(db, store, journal, row, barrier, now, planned=True)
                         else:
-                            seq = self._verify_before_plan_tx(db, store, journal, row, barrier, now)
+                            seq = self._verify_admission_tx(db, store, journal, row, barrier, now, planned=False)
                             details["journal_source"] = "admission_witnesses"
                     if risk.crash_holds.keys() != {barrier.reservation_id} or risk.unbooked:
                         raise PilotConflictError("crash_barrier_open")
@@ -1253,29 +1264,50 @@ class PilotLedgerBridge:
             FROM pilot_config_events WHERE event_type IN ('submit_claimed','submit_resolved')
             AND json_extract(details_json,'$.attempt_id')=? ORDER BY rowid""", (aid,))]
 
-    @classmethod
-    def _verify_before_plan_tx(cls, db, store, journal, row, barrier, now):
+    @staticmethod
+    def _verify_admission_tx(db, store, journal, row, barrier, now, *, planned):
         aid, eid = row["attempt_id"], row["execution_id"]
+        if sanitize_pilot_payload(aid) != aid:
+            raise PilotConflictError("crash_barrier_open")
+        conn = journal.connection
         consumed = store._conn.execute("""SELECT r.binding,r.reserved_at,e.details_json
-            FROM pilot_finance_v1_reservations r JOIN pilot_config_events e ON e.recorded_at=r.reserved_at
-            WHERE r.reservation_id=? AND e.event_type='one_shot_consumed'""", (aid,)).fetchall()
+            FROM pilot_finance_v1_reservations r LEFT JOIN pilot_config_events e ON e.recorded_at=r.reserved_at
+            AND e.event_type='one_shot_consumed' WHERE r.reservation_id=?""", (aid,)).fetchall()
+        if planned:
+            plan = journal.list_entries(eid)[0]
+            event = plan.payload.get("event") or {}
+            # Older, non-micro PLAN → ABORT has no grant. A bound PLAN
+            # must match its reservation, even if it predates witnesses.
+            if not consumed or (len(consumed) == 1 and consumed[0]["details_json"] == "{}"):
+                if conn.execute("SELECT 1 FROM admission_witnesses WHERE execution_id=?", (eid,)).fetchone():
+                    raise PilotConflictError("crash_barrier_open")
+                if "reservation_binding" not in event:
+                    return None
+                if not consumed:
+                    raise PilotConflictError("crash_barrier_open")
         if (len(consumed) != 1 or eid != "pilot-" + aid or row["unverified_pilot_override"]
+                or not consumed[0]["details_json"]
                 or not row["started_at"] <= consumed[0]["reserved_at"] <= row["finished_at"] <= barrier.opened_at <= now
-                or store.overfill_incidents() or cls._submit_audit_tx(store, aid)
-                or db.execute("SELECT 1 FROM events WHERE json_extract(data,'$.audit_attempt_id')=?", (aid,)).fetchone()):
+                or (not planned and db.execute("SELECT 1 FROM events WHERE json_extract(data,'$.audit_attempt_id')=?",
+                                               (aid,)).fetchone())):
             raise PilotConflictError("crash_barrier_open")
         binding, _, raw = consumed[0]
+        if planned:
+            if (plan.command_kind != "PLAN" or plan.recorded_at < consumed[0]["reserved_at"]
+                    or event.get("reservation_binding") != binding or event.get("receipt_schema") != "provider_receipt/v1"):
+                raise PilotConflictError("crash_barrier_open")
+            if raw == "{}":
+                return None
         evidence = json.loads(raw)
-        conn = journal.connection
         if (not isinstance(evidence, dict) or evidence.keys() != {"witness_seq", "witness_id"}
                 or type(evidence["witness_seq"]) is not int or evidence["witness_seq"] <= 0
                 or type(evidence["witness_id"]) is not str or not evidence["witness_id"]
-                or conn.execute("PRAGMA quick_check").fetchone()[0] != "ok"
-                or conn.execute("PRAGMA foreign_key_check").fetchone()
-                or conn.execute("SELECT 1 FROM intents WHERE execution_id=? OR intent_id IN (?,?,?)",
-                                (eid, eid+":LEG1", eid+":LEG2", eid+":STORNO")).fetchone()
-                or conn.execute("""SELECT 1 FROM journal_entries WHERE execution_id=? OR
-                    json_extract(payload_json,'$.event.reservation_binding')=?""", (eid, binding)).fetchone()):
+                or (not planned and (conn.execute("PRAGMA quick_check").fetchone()[0] != "ok"
+                    or conn.execute("PRAGMA foreign_key_check").fetchone()
+                    or conn.execute("SELECT 1 FROM intents WHERE execution_id=? OR intent_id IN (?,?,?)",
+                                    (eid, eid+":LEG1", eid+":LEG2", eid+":STORNO")).fetchone()
+                    or conn.execute("""SELECT 1 FROM journal_entries WHERE execution_id=? OR
+                        json_extract(payload_json,'$.event.reservation_binding')=?""", (eid, binding)).fetchone()))):
             raise PilotConflictError("crash_barrier_open")
         anchor = conn.execute("""SELECT ledger_seq,ledger_event FROM admission_witnesses
             WHERE seq=? AND witness_id=? AND execution_id=? AND binding=? AND first_book=? AND second_book=?""",
@@ -1285,8 +1317,8 @@ class PilotLedgerBridge:
             raise PilotConflictError("crash_barrier_open")
         return evidence["witness_seq"]
 
-    @classmethod
-    def _verify_veto_storno_tx(cls, store, row, rec, entries, cancel):
+    @staticmethod
+    def _verify_veto_storno_tx(row, rec, entries, cancel):
         # A missing LEG2 intent is insufficient. Verify the transition that
         # prohibited dispatch and the immediately following cancellation intent.
         eid = row["execution_id"]
@@ -1309,8 +1341,6 @@ class PilotLedgerBridge:
                 or entries.index(start) != entries.index(veto) + 1
                 or any(e.to_state == ExecutionState.LEG2_SUBMITTING or e.command_kind == "LEG2_PRE_SUBMIT_INTENT"
                        for e in entries)
-                or cls._submit_audit_tx(store, row["attempt_id"]) != [
-                    ("submit_claimed", "LEG1", None), ("submit_resolved", "LEG1", "ACCEPTED")]
                 or any(rec.runtime.get("leg2_" + k, "missing") is not None for k in
                        ("submitted_at", "accepted_at", "accepted_cents", "accepted_odds", "ticket_id"))
                 or cancel.intent_id != eid + ":STORNO" or cancel.stake_cents != 100
@@ -1339,6 +1369,7 @@ class PilotLedgerBridge:
                                        "OR outcome='AMBIGUOUS_SUBMIT'").fetchone()):
             raise PilotConflictError("crash_barrier_open")
         journal.verify_execution_integrity(eid)
+        cls._verify_admission_tx(db, store, journal, row, barrier, now, planned=True)
         rec = journal.get_execution(eid)
         entries = journal.list_entries(eid)
         event = rec.snapshot["event"]
@@ -1351,7 +1382,7 @@ class PilotLedgerBridge:
             ExecutionState.STORNO_CONFIRMED: {"LEG1": "CONFIRMED", "LEG2": "REJECTED", "STORNO": "CONFIRMED"},
         }.get(rec.state)
         if rec.state == ExecutionState.STORNO_CONFIRMED and "LEG2" not in phases:
-            cls._verify_veto_storno_tx(store, row, rec, entries, phases.get("STORNO"))
+            cls._verify_veto_storno_tx(row, rec, entries, phases.get("STORNO"))
             expected = {"LEG1": "CONFIRMED", "STORNO": "CONFIRMED"}
         if (not expected or {k: i.status for k, i in phases.items()} != expected
                 or claims.keys() != expected.keys() - {"STORNO"}
@@ -1361,6 +1392,7 @@ class PilotLedgerBridge:
                 or any(not row["started_at"] <= e.recorded_at <= now for e in entries)
                 or any(row[f"leg{i}_bookmaker"] != rec.runtime[f"leg{i}_bookmaker"] for i in (1, 2))):
             raise PilotConflictError("crash_barrier_open")
+        audit = []
         parent = None
         for phase in ("LEG1", "LEG2"):
             claim = claims.get(phase)
@@ -1368,6 +1400,8 @@ class PilotLedgerBridge:
                 continue
             intent = phases[phase]
             accepted = intent.status == "CONFIRMED"
+            audit.extend([("submit_claimed", phase, None),
+                          ("submit_resolved", phase, "ACCEPTED" if accepted else "REJECTED")])
             kind = phase + ("_CONFIRM" if accepted else "_REJECT")
             proof = [e for e in entries if e.command_kind == kind]
             if (len(proof) != 1 or proof[0].seq != intent.resolved_seq
@@ -1385,6 +1419,8 @@ class PilotLedgerBridge:
                 parent = debit["op"]
             elif debit:
                 raise PilotConflictError("crash_barrier_open")
+        if cls._submit_audit_tx(store, aid) != audit:
+            raise PilotConflictError("crash_barrier_open")
         if "STORNO" in phases:
             cls._verify_refund_tx(db, aid, parent, rec, entries[-1])
         return entries[-1].seq
