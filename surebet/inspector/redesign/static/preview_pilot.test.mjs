@@ -41,6 +41,12 @@ import {
   PILOT_ENDPOINTS,
   normalizeTimelineStep,
   createPilotController,
+  PILOT_POLICY_LEGACY_V1,
+  PILOT_POLICY_V2,
+  PILOT_POLICY_V2_LIMITS,
+  PILOT_POLICY_V2_RISK_NOTE_SK,
+  normalizePilotPolicy,
+  evaluatePolicySwitchGate,
 } from "./preview_pilot.js";
 import { createBetTrackerV2Controller } from "./preview_bt.js";
 
@@ -3382,6 +3388,390 @@ describe("R34c: attempt outcome categories, filters and summary metrics", () => 
     books.dispatch("change", { target: { value: "Tipos" } });
     await new Promise((r) => setTimeout(r, 5));
     assert.match(urls.at(-1), /category=technical&bookmaker=Tipos/);
+  }));
+});
+
+describe("Pilot policy v2 UI & standalone config switching", () => {
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const attr = (node, key, value) => node.find((e) => e.attrs[key] === value);
+  const pilotFor = (fetchFn) => createPilotController({ getAuthKey: () => VALID_KEY, fetchFn });
+
+  it("normalizes pilot_policy strictly (legacy default, v2 bounds, and fail-closed unknown without echoing)", () => {
+    for (const missing of [undefined, null, "", "   "]) {
+      const p = normalizePilotPolicy(missing);
+      assert.equal(p.id, PILOT_POLICY_LEGACY_V1);
+      assert.equal(p.isLegacy, true);
+      assert.equal(p.isV2, false);
+      assert.equal(p.known, true);
+      assert.equal(p.unknown, false);
+      assert.equal(p.explicit, false);
+    }
+
+    for (const raw of ["legacy_micro/v1", { id: "legacy_micro/v1" }, { policy: "legacy_micro/v1" }]) {
+      const p = normalizePilotPolicy(raw);
+      assert.equal(p.id, "legacy_micro/v1");
+      assert.equal(p.explicit, true);
+      assert.equal(p.isLegacy, true);
+      assert.equal(p.isV2, false);
+    }
+
+    for (const raw of ["pilot_policy/v2", { id: "pilot_policy/v2" }, { schema: "pilot_policy/v2" }]) {
+      const p = normalizePilotPolicy(raw);
+      assert.equal(p.id, "pilot_policy/v2");
+      assert.equal(p.explicit, true);
+      assert.equal(p.isV2, true);
+      assert.equal(p.isLegacy, false);
+      assert.equal(p.known, true);
+      assert.equal(p.unknown, false);
+      assert.equal(p.bounds.length, 8);
+      assert.deepEqual(p.bounds.map((b) => b.valueSk), [
+        "25 € spolu",
+        "24 € na nohu",
+        "3 tikety na stávkovku denne",
+        "1 % ROI",
+        "25 € strata/pokus",
+        "1000 €/deň",
+        "60 % dôvera",
+        "08:00–plávajúci koniec do 01:30",
+      ]);
+      assert.equal(p.riskNoteSk, PILOT_POLICY_V2_RISK_NOTE_SK);
+      assert.equal(PILOT_POLICY_V2_LIMITS.activeHoursLabelSk, "08:00–plávajúci koniec do 01:30");
+    }
+
+    for (const bad of ["pilot_policy/v99", "SECRET_POLICY_TOKEN", "constructor", true, 42, [], {}]) {
+      const p = normalizePilotPolicy(bad);
+      assert.equal(p.id, "unknown");
+      assert.equal(p.known, false);
+      assert.equal(p.unknown, true);
+      assert.equal(p.isV2, false);
+      assert.equal(p.isLegacy, false);
+      assert.equal(p.bounds, null);
+
+      const st = normalizePilotStatus({
+        ...makeStatusPayload({ nike: { status: "logged_in", logged_in: true } }),
+        pilot_policy: bad,
+      });
+      const gate = evaluateLiveToggleGate(st);
+      assert.equal(gate.allowed, false);
+      assert.ok(gate.blockers.includes("unknown_pilot_policy"));
+      assert.doesNotMatch(gate.reasonSk, /SECRET_POLICY_TOKEN|v99|constructor/);
+      assert.doesNotMatch(buildLiveConfirmSummary(st), /SECRET_POLICY_TOKEN|v99|constructor/);
+    }
+
+    assert.equal(evaluatePolicySwitchGate(null, PILOT_POLICY_V2).allowed, false);
+    assert.equal(evaluatePolicySwitchGate(normalizePilotStatus(makeStatusPayload()), "invalid").allowed, false);
+    assert.equal(evaluatePolicySwitchGate(normalizePilotStatus(makeStatusPayload({ mode: "live", live_enabled: true })), PILOT_POLICY_V2).allowed, false);
+    assert.equal(evaluatePolicySwitchGate(normalizePilotStatus({ ...makeStatusPayload(), pilot_policy: PILOT_POLICY_V2 }), PILOT_POLICY_V2).alreadyActive, true);
+    assert.equal(evaluatePolicySwitchGate(normalizePilotStatus(makeStatusPayload()), PILOT_POLICY_V2).allowed, true);
+  });
+
+  it("displays all pilot_policy/v2 bounds, unverified-rule risk, no balances/secrets, and fail-closed unknown banner", withDomAndBlobMocks(async (dom) => {
+    const v2Payload = {
+      ...makeStatusPayload({
+        mode: "off",
+        live_enabled: false,
+        dry_run: false,
+        today_count: 1,
+        daily_limit: 3,
+        max_stake_eur: 15,
+        nike: { status: "logged_in", logged_in: true, balance_display: "987,65 €" },
+        fortuna: { status: "logged_in", logged_in: true, balance_display: "456,78 €" },
+      }),
+      pilot_policy: PILOT_POLICY_V2,
+    };
+
+    const pilot = pilotFor(async () => jsonResponse(200, v2Payload));
+    await pilot.refreshStatus();
+    const section = pilot.renderSection();
+
+    assert.equal(attr(section, "data-pilot-policy-panel", PILOT_POLICY_V2).attrs["data-pilot-policy-known"], "true");
+    assert.equal(attr(section, "data-pilot-policy-option", PILOT_POLICY_V2).attrs["aria-pressed"], "true");
+    assert.equal(attr(section, "data-pilot-policy-option", PILOT_POLICY_LEGACY_V1).attrs["aria-pressed"], "false");
+
+    const boundsBox = attr(section, "data-pilot-policy-v2-bounds", "true");
+    assert.ok(boundsBox);
+    for (const expected of [
+      "25 € spolu",
+      "24 € na nohu",
+      "3 tikety na stávkovku denne",
+      "1 % ROI",
+      "25 € strata/pokus",
+      "1000 €/deň",
+      "60 % dôvera",
+      "08:00–plávajúci koniec do 01:30",
+    ]) {
+      assert.ok(boundsBox.textContent.includes(expected), `Missing v2 bound: ${expected}`);
+    }
+
+    const riskBox = attr(section, "data-pilot-policy-risk", "unverified-rules");
+    assert.ok(riskBox);
+    assert.match(riskBox.textContent, /Riziko neoverených pravidiel/);
+    assert.match(riskBox.textContent, /nie sú plne overené/);
+    assert.doesNotMatch(section.textContent, /pravidlá vyhodnotenia sú (?:plne )?overené/i);
+    assert.doesNotMatch(section.textContent, /\boverené pravidlá/i);
+    assert.doesNotMatch(section.textContent, /Max vklad: 15 €/);
+    assert.doesNotMatch(section.textContent, /987,65|456,78/);
+    assert.equal(section.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "password").length, 0);
+
+    // Unknown policy from status fails closed without echoing raw value
+    const unknownPilot = pilotFor(async () => jsonResponse(200, { ...v2Payload, pilot_policy: "SECRET_BAD_POLICY" }));
+    await unknownPilot.refreshStatus();
+    const unknownSec = unknownPilot.renderSection();
+    assert.ok(attr(unknownSec, "data-pilot-policy-unknown", "true"));
+    assert.notEqual(attr(unknownSec, "id", "p-pl-live-switch").getAttribute("disabled"), null);
+    assert.doesNotMatch(unknownSec.textContent, /SECRET_BAD_POLICY/);
+    assert.equal(attr(dom.body, "data-pilot-modal", "confirm-live"), null);
+    pilot.wipe();
+    unknownPilot.wipe();
+  }));
+
+  it("switches legacy_micro/v1 <-> pilot_policy/v2 via standalone POST /api/pilot/config only outside LIVE without arming any mode", withDomAndBlobMocks(async (dom) => {
+    const configCalls = [];
+    let currentStatus = {
+      ...makeStatusPayload({
+        mode: "off",
+        live_enabled: false,
+        dry_run: false,
+        nike: { status: "logged_in", logged_in: true, balance_display: "310,00 €" },
+      }),
+      pilot_policy: PILOT_POLICY_LEGACY_V1,
+    };
+    let configMode = "normal";
+    let resolveSlowPolicy = null;
+
+    const root = dom.document.createElement("section");
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: (url, init = {}) => {
+        const method = init.method || "GET";
+        const body = init.body ? JSON.parse(init.body) : null;
+        if (url === "/api/pilot/status") return Promise.resolve(jsonResponse(200, currentStatus));
+        if (url === "/api/pilot/config" && method === "POST") {
+          configCalls.push(body);
+          if (configMode === "slow_policy") {
+            return new Promise((resolve) => { resolveSlowPolicy = resolve; });
+          }
+          if (configMode === "conflict_409") {
+            return Promise.resolve(jsonResponse(409, { error: "live_armed", detail: "SECRET_SERVER_DETAIL" }));
+          }
+          if (configMode === "contradict_mode") {
+            return Promise.resolve(jsonResponse(200, {
+              ok: true,
+              status: { ...currentStatus, pilot_policy: body.pilot_policy, mode: "live", live_enabled: true },
+            }));
+          }
+          if (configMode === "contradict_policy") {
+            return Promise.resolve(jsonResponse(200, { ok: true, status: currentStatus }));
+          }
+          if (typeof body.pilot_policy === "string") {
+            currentStatus = { ...currentStatus, pilot_policy: body.pilot_policy };
+          } else if (typeof body.dry_run === "boolean") {
+            currentStatus = { ...currentStatus, mode: body.dry_run ? "dry_run" : "off", dry_run: body.dry_run, live_enabled: false };
+          } else if (body.live_enabled === true) {
+            currentStatus = { ...currentStatus, mode: "live", live_enabled: true, dry_run: false };
+          } else if (body.live_enabled === false) {
+            currentStatus = { ...currentStatus, mode: "off", live_enabled: false };
+          }
+          return Promise.resolve(jsonResponse(200, { ok: true, status: currentStatus }));
+        }
+        if (url === "/api/pilot/emergency-stop" && method === "POST") {
+          currentStatus = { ...currentStatus, mode: "halted", live_enabled: false, dry_run: false, halted: true, halted_reason: "Manuálny stop" };
+          return Promise.resolve(jsonResponse(200, { ok: true, halted: true, status: currentStatus }));
+        }
+        return Promise.resolve(jsonResponse(404, { error: "not_found" }));
+      },
+      onChange: () => {
+        const sec = pilot.renderSection();
+        if (sec) { root.childNodes = []; root.appendChild(sec); }
+      },
+    });
+
+    await pilot.load({ includeAudits: false });
+    assert.equal(pilot.getStatus().pilotPolicy.id, PILOT_POLICY_LEGACY_V1);
+    assert.equal(pilot.isLive(), false);
+
+    // 1. OFF: switch to v2 sends ONLY { pilot_policy: "pilot_policy/v2" }, mode remains OFF
+    attr(root, "data-pilot-policy-option", PILOT_POLICY_V2).dispatch("click");
+    await tick();
+    assert.deepEqual(configCalls.at(-1), { pilot_policy: PILOT_POLICY_V2 });
+    assert.equal(pilot.getStatus().pilotPolicy.id, PILOT_POLICY_V2);
+    assert.equal(pilot.getStatus().mode.code, "off");
+    assert.equal(pilot.isLive(), false);
+    assert.match(root.textContent, /Režim pilota sa nezmenil/);
+
+    // 2. DRY-RUN: switch v2 -> v1 -> v2 sends ONLY { pilot_policy }, preserves DRY-RUN and never arms LIVE
+    attr(root, "id", "p-pl-dryrun-switch").dispatch("click");
+    await tick();
+    assert.equal(pilot.getStatus().dryRun, true);
+
+    attr(root, "data-pilot-policy-option", PILOT_POLICY_LEGACY_V1).dispatch("click");
+    await tick();
+    assert.deepEqual(configCalls.at(-1), { pilot_policy: PILOT_POLICY_LEGACY_V1 });
+    assert.equal(pilot.getStatus().dryRun, true);
+    assert.equal(pilot.isLive(), false);
+
+    attr(root, "data-pilot-policy-option", PILOT_POLICY_V2).dispatch("click");
+    await tick();
+    assert.deepEqual(configCalls.at(-1), { pilot_policy: PILOT_POLICY_V2 });
+    assert.equal(pilot.getStatus().dryRun, true);
+    assert.equal(pilot.isLive(), false);
+
+    // 3. Invalidating open LIVE confirmation modal if pilot_policy changes underneath
+    attr(root, "id", "p-pl-live-switch").dispatch("click");
+    const modal1 = attr(dom.body, "data-pilot-modal", "confirm-live");
+    assert.ok(modal1);
+    assert.match(modal1.textContent, /25 € spolu.*24 € na nohu.*3 tikety na stávkovku denne/);
+    assert.match(modal1.textContent, /Riziko neoverených pravidiel/);
+
+    currentStatus = { ...currentStatus, pilot_policy: PILOT_POLICY_LEGACY_V1 };
+    await pilot.refreshStatus({ silent: true });
+    assert.equal(attr(dom.body, "data-pilot-modal", "confirm-live"), null);
+
+    // Switch back to v2, then arm LIVE via confirmation modal -> sends ONLY { live_enabled: true }
+    attr(root, "data-pilot-policy-option", PILOT_POLICY_V2).dispatch("click");
+    await tick();
+    attr(root, "id", "p-pl-live-switch").dispatch("click");
+    const modal2 = attr(dom.body, "data-pilot-modal", "confirm-live");
+    assert.ok(modal2);
+    modal2.findAll((e) => e.tagName === "BUTTON").find((b) => b.textContent.includes("Aktivovať živý pilot")).dispatch("click");
+    await tick();
+    assert.deepEqual(configCalls.at(-1), { live_enabled: true });
+    assert.equal(pilot.isLive(), true);
+
+    // 4. LIVE: both policy buttons are disabled and programmatic click sends 0 POSTs
+    const callsBeforeLivePolicyClick = configCalls.length;
+    const optV1Live = attr(root, "data-pilot-policy-option", PILOT_POLICY_LEGACY_V1);
+    const optV2Live = attr(root, "data-pilot-policy-option", PILOT_POLICY_V2);
+    assert.notEqual(optV1Live.getAttribute("disabled"), null);
+    assert.notEqual(optV2Live.getAttribute("disabled"), null);
+    optV1Live.dispatch("click");
+    await tick();
+    assert.equal(configCalls.length, callsBeforeLivePolicyClick);
+    assert.match(root.textContent, /len pri vypnutom LIVE/);
+
+    // Turn LIVE off -> policy buttons unlock again
+    attr(root, "id", "p-pl-live-switch").dispatch("click");
+    await tick();
+    assert.equal(pilot.isLive(), false);
+    assert.equal(attr(root, "data-pilot-policy-option", PILOT_POLICY_LEGACY_V1).getAttribute("disabled"), null);
+
+    // 5. Contradictory responses & 409 conflict fail safely without echoing server details
+    configMode = "contradict_mode";
+    attr(root, "data-pilot-policy-option", PILOT_POLICY_LEGACY_V1).dispatch("click");
+    await tick();
+    assert.match(root.textContent, /Výsledok zmeny nie je overený/);
+    // Refresh restores the real server status (OFF) before testing the next mismatch
+    await pilot.refreshStatus();
+    assert.equal(pilot.isLive(), false);
+
+    configMode = "contradict_policy";
+    attr(root, "data-pilot-policy-option", PILOT_POLICY_LEGACY_V1).dispatch("click");
+    await tick();
+    assert.match(root.textContent, /Výsledok zmeny nie je overený/);
+
+    configMode = "conflict_409";
+    attr(root, "data-pilot-policy-option", PILOT_POLICY_LEGACY_V1).dispatch("click");
+    await tick();
+    assert.match(root.textContent, /LIVE musí byť vypnutý a automat voľný/);
+    assert.doesNotMatch(root.textContent, /SECRET_SERVER_DETAIL/);
+
+    // 6. E-STOP race guard: slow policy switch MUST NOT overwrite emergency stop
+    configMode = "slow_policy";
+    attr(root, "data-pilot-policy-option", PILOT_POLICY_LEGACY_V1).dispatch("click");
+    assert.ok(resolveSlowPolicy);
+    attr(root, "data-pilot-action", "emergency-stop").dispatch("click");
+    await tick();
+    assert.equal(pilot.getStatus().mode.code, "halted");
+    resolveSlowPolicy(jsonResponse(200, {
+      ok: true,
+      status: { ...currentStatus, pilot_policy: PILOT_POLICY_LEGACY_V1, mode: "live", live_enabled: true },
+    }));
+    await tick();
+    assert.equal(pilot.getStatus().mode.code, "halted");
+    assert.equal(pilot.isLive(), false);
+    pilot.wipe();
+  }));
+
+  it("caps LIVE limit edits to pilot_policy/v2 ceilings and refuses to POST values above them", withDomAndBlobMocks(async (dom) => {
+    const policyPosts = [];
+    const baseLivePolicy = {
+      min_roi_bp: 100,
+      global_eur: 1000,
+      books: {
+        FortunaSK: { enabled: true, daily: 3, max_eur: 25, exposure_eur: 1000 },
+        NikeSK: { enabled: true, daily: 3, max_eur: 25, exposure_eur: 1000 },
+      },
+    };
+    const root = dom.document.createElement("section");
+    const pilot = createPilotController({
+      getAuthKey: () => VALID_KEY,
+      fetchFn: async (url, init = {}) => {
+        if (url === "/api/pilot/status") {
+          return jsonResponse(200, {
+            ...makeStatusPayload({ nike: { status: "logged_in", logged_in: true } }),
+            pilot_policy: PILOT_POLICY_V2,
+            sk_books: ["FortunaSK", "NikeSK"],
+            live_books: ["FortunaSK", "NikeSK"],
+            enabled_books: ["FortunaSK", "NikeSK"],
+            live_policy: baseLivePolicy,
+          });
+        }
+        if (url === "/api/pilot/live-policy" && init.method === "POST") {
+          policyPosts.push(JSON.parse(init.body));
+          return jsonResponse(200, { ok: true });
+        }
+        return jsonResponse(200, { items: [] });
+      },
+      onChange: () => {
+        const sec = pilot.renderSection();
+        if (sec) { root.childNodes = []; root.appendChild(sec); }
+      },
+    });
+    await pilot.load({ includeAudits: false });
+
+    const policySec = attr(root, "data-policy", "live");
+    assert.ok(policySec);
+    assert.doesNotMatch(policySec.textContent, /Týždeň 1|Týždeň 4/);
+
+    const numberInputs = policySec.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "number");
+    assert.deepEqual(
+      numberInputs.map((i) => [i.attrs.min, i.attrs.max]),
+      [
+        ["1", "100"],     // Min. ROI %
+        ["0", "1000"],    // Celková expozícia €
+        ["1", "3"],       // FortunaSK Denne
+        ["2", "25"],      // FortunaSK Spolu €
+        ["0", "1000"],    // FortunaSK Expozícia €
+        ["1", "3"],       // NikeSK Denne
+        ["2", "25"],      // NikeSK Spolu €
+        ["0", "1000"],    // NikeSK Expozícia €
+      ],
+    );
+
+    const form = policySec.find((e) => e.tagName === "FORM");
+    const submitForm = () => form.dispatch("submit", { preventDefault() {} });
+
+    // Exceeding daily cap (4 > 3) MUST NOT POST
+    numberInputs[2].dispatch("input", { target: { valueAsNumber: 4 } });
+    submitForm();
+    await tick();
+    assert.equal(policyPosts.length, 0);
+    assert.match(attr(root, "data-policy", "live").textContent, /stropy politiky v2/);
+
+    // Exceeding total stake cap (26 > 25) MUST NOT POST
+    numberInputs[2].dispatch("input", { target: { valueAsNumber: 3 } });
+    numberInputs[3].dispatch("input", { target: { valueAsNumber: 26 } });
+    submitForm();
+    await tick();
+    assert.equal(policyPosts.length, 0);
+
+    // Exceeding daily global cap (1001 > 1000) MUST NOT POST
+    numberInputs[3].dispatch("input", { target: { valueAsNumber: 25 } });
+    numberInputs[1].dispatch("input", { target: { valueAsNumber: 1001 } });
+    submitForm();
+    await tick();
+    assert.equal(policyPosts.length, 0);
+    pilot.wipe();
   }));
 });
 import { readFileSync } from "node:fs";
