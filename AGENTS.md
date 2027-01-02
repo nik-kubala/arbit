@@ -177,9 +177,16 @@ unavailable (e.g. `proxmox2`) or fails/hits a provider limit. Models by alias:
 
 **Automated cross-model PR review loop** — evaluated at most **once per complete PR** by the top-level orchestrator;
 delegated subagents never run it (they implement, test, report back). Exploratory runs, experiment branches and Draft
-PRs skip review until the owner promotes the branch to a ready-to-merge PR into `main`. Max 1 reviewer per PR:
-- **Always 1×:** touches `surebet/execution/`, `deploy/` (systemd, Phase B, proxy probe), `formal/`, proxy/security/
-  redaction, SQLite schemas/migrations, the bookmaker registry, public API contracts, or >10 files — any author.
+PRs skip review until the owner promotes the branch to a ready-to-merge PR into `main`. Default is 1 reviewer per PR;
+dual review is reserved for high-risk changes:
+- **1× (default):** PRs requiring review that do not meet the dual-review list below.
+- **Dual review (2×, parallel) — high-risk:** touches `surebet/execution/`, `deploy/` (systemd, Phase B, proxy
+  probe), `formal/`, proxy/security/redaction, SQLite schemas/migrations, LIVE gates, the bookmaker registry, public
+  API contracts, or >10 files. Launch two independent cross-family reviewers on the same exact SHA/diff in parallel
+  (never sequentially); primary = stronger blocking reviewer, secondary = edge-case/P2 coverage. Every `P0`/`P1`
+  from either reviewer blocks merge and must be fixed or explicitly waived by the owner. Skip dual review for docs,
+  UI/CSS, test-only, renames and small low-risk diffs (≈2× tokens for mostly P2 findings). This list overrides the
+  0-extra-review exemptions below.
 - **Flagship orchestrator** (Opus/Astra/Neon) + Flash/DeepSeek subagents (≤10 files, non-critical): 0 extra review
   — orchestrator inspects child output at integration; CI covers regressions.
 - **Standalone Flash/DeepSeek PR:** 0 review for docs/`AGENTS.md`/tests/lint/fixtures/dead-code removal (CI
@@ -192,15 +199,19 @@ PRs skip review until the owner promotes the branch to a ready-to-merge PR into 
    when `antigravity` is unavailable). Author Gemini (Neon) → `opencode` → `anthropic/claude-opus-5-6` (`high`)
    or `openai/gpt-6.3-astra` (`high`). Reviewer inspects the diff against `origin/main`, checks AGENTS.md
    compliance (no scratch files like `docs/superpowers/...`), security/contract/migration invariants and targeted
-   tests; returns `APPROVE` or `CHANGES REQUESTED` with `P0`/`P1`/`P2` findings (`file:line`).
+   tests; returns `APPROVE` or `CHANGES REQUESTED` with `P0`/`P1`/`P2` findings (`file:line`). For dual review,
+   launch both reviewers in the same turn on the same SHA with the same brief; each must return `APPROVE` or
+   `CHANGES REQUESTED`. A reviewer who later disproves a finding retracts it in a follow-up; use corrected counts
+   and verdicts.
 2. **Fix & delta re-verify:** on `CHANGES REQUESTED` (any `P0`/`P1`), the author fixes all `P0`/`P1` (and
    worthwhile `P2`), re-runs affected tests, commits/pushes, then requests a delta-only re-verification on the
    reviewer's thread (`t3_thread_send` + `t3_thread_wait` if available, else a delta `delegate_task` over
    `prev_sha..new_sha`).
 3. **Hard cap:** max 3 rounds (1 initial + up to 2 delta re-verifications). Unresolved `P0`/`P1` after round 3 →
    stop and escalate the exact findings to the owner; never loop indefinitely.
-4. **Owner handoff:** on `APPROVE` (0 `P0` / 0 `P1`), finalize/push the PR; the final Slovak report lists reviewer
-   model, rounds, final verdict and findings caught and resolved.
+4. **Owner handoff:** on `APPROVE` (0 `P0` / 0 `P1`) from every required reviewer, finalize/push the PR; the final
+   Slovak report lists reviewer model(s), rounds, final verdict(s), findings caught and resolved, and any findings
+   retracted after follow-up.
 
 ---
 Older code references: §5.2 → proxy rules in both subsystem guides; §9 → section 3 (Collection guard);
