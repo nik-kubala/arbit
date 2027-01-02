@@ -203,6 +203,16 @@ class StakeAdapter(BaseBrowserExecutionAdapter):
     def query_ticket_status(self, *args, **kwargs):
         raise PilotLockError('Stake has no ticket navigation')
 
+    def reread_accepted_ticket(self, reread_request, *, audit=None, now_ts=None):
+        del reread_request, audit, now_ts
+        from ..readers.accepted_ticket_reread import AcceptedTicketRereadResult, RereadStatus
+        return AcceptedTicketRereadResult(
+            status=RereadStatus.UNCERTAIN_HALT,
+            halt_required=True,
+            reason_code='history_reread_unverified',
+            bookmaker=self.BOOKMAKER,
+        )
+
     def cancel_leg_online(self, ticket_id, *, dry_run=True, audit=None, leg=None, now_ts=None, **kwargs):
         if dry_run is not True:
             raise PilotLockError('no_online_storno')

@@ -12,6 +12,7 @@ can establish these facts. This module grants no capability or authorization.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, fields
 from decimal import Decimal
@@ -192,6 +193,197 @@ def bind_provider_receipt(receipts: object, *, request: PilotSubmitRequest, resu
                                      or receipt.ticket_storno_deadline_at <= received_at))):
         raise ReceiptError("receipt_terms_invalid")
     return receipt
+
+
+def _wire_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value) or Decimal(str(value)) != Decimal(text):
+        raise ReceiptError("schema_invalid")
+    return value
+
+
+def _wire_constant(_text: str) -> float:
+    raise ReceiptError("schema_invalid")
+
+
+def _parse_unfiltered_receipt(rows: object, *, missing_code: str = "receipt_ambiguous") -> ProviderReceipt:
+    if rows is None:
+        raise ReceiptError(missing_code)
+    if type(rows) is str:
+        if rows == "":
+            raise ReceiptError(missing_code)
+        if len(rows) > 65536:
+            raise ReceiptError("schema_invalid")
+        try:
+            rows = json.loads(
+                rows,
+                object_pairs_hook=_unique_fields,
+                parse_float=_wire_float,
+                parse_constant=_wire_constant,
+            )
+        except ReceiptError:
+            raise
+        except (ValueError, RecursionError):
+            raise ReceiptError("schema_invalid") from None
+    if type(rows) not in (list, tuple):
+        raise ReceiptError("schema_invalid")
+    if len(rows) == 0:
+        raise ReceiptError(missing_code)
+    if len(rows) != 1:
+        raise ReceiptError("receipt_ambiguous")
+    row = rows[0]
+    if type(row) is ProviderReceipt:
+        return row
+    if type(row) is not dict or any(type(key) is not str for key in row):
+        raise ReceiptError("schema_invalid")
+    if row.get("status") == "rejected":
+        row = dict.fromkeys(_TERMS) | row
+    if row.keys() != _FIELDS:
+        raise ReceiptError("schema_invalid")
+    return ProviderReceipt(**row)
+
+
+def _validate_original_acceptance(
+    *,
+    request: PilotSubmitRequest,
+    accepted_result: PilotSubmitResult,
+    press_times: tuple[float, ...] | list[float],
+    original_received_at: float,
+    queried_at: float,
+    original_receipt: object = None,
+    press_deadline: object = None,
+    deadline_at: float | None = None,
+) -> ProviderReceipt:
+    """Validate the original single-press acceptance and monotonic query window before re-read."""
+    if type(request) is not PilotSubmitRequest or type(accepted_result) is not PilotSubmitResult:
+        raise ReceiptError("schema_invalid")
+    if type(press_times) not in (list, tuple) or len(press_times) != 1:
+        raise ReceiptError("receipt_press_count")
+    if accepted_result.pressed_at is not None and (
+        type(accepted_result.pressed_at) not in (int, float)
+        or accepted_result.pressed_at != press_times[0]
+    ):
+        raise ReceiptError("receipt_press_count")
+    if (
+        accepted_result.status not in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED)
+        or accepted_result.pending_delivery is not None
+    ):
+        raise ReceiptError("receipt_unbound")
+    if original_receipt is None:
+        if accepted_result.provider_proof is None:
+            raise ReceiptError("receipt_unbound")
+        orig = proof_receipt(proof_wire(accepted_result.provider_proof))
+    else:
+        orig_input = [original_receipt] if type(original_receipt) is ProviderReceipt else original_receipt
+        orig = _parse_unfiltered_receipt(orig_input, missing_code="receipt_unbound")
+        if accepted_result.provider_proof is not None and (
+            type(accepted_result.provider_proof) is not type(provider_proof(orig))
+            or proof_receipt(proof_wire(accepted_result.provider_proof)) != orig
+        ):
+            raise ReceiptError("receipt_unbound")
+    orig = bind_provider_receipt(
+        [orig],
+        request=request,
+        result=accepted_result,
+        press_times=press_times,
+        received_at=original_received_at,
+        direct=True,
+    )
+    if orig.status != "accepted":
+        raise ReceiptError("receipt_unbound")
+    if orig.accepted_cents > request.stake_cents:
+        raise ReceiptError("receipt_terms_invalid")
+    if press_deadline is not None:
+        from .submit_trace import PressDeadline
+
+        if type(press_deadline) is not PressDeadline:
+            raise ReceiptError("schema_invalid")
+        if press_deadline.leg != orig.leg:
+            raise ReceiptError("receipt_unbound")
+        if not (
+            request.submitted_at
+            <= press_deadline.journal_max_at
+            <= press_times[0]
+            < press_deadline.press_deadline_at
+        ):
+            raise ReceiptError("receipt_time_invalid")
+    _require_times(original_received_at, queried_at)
+    if original_received_at > queried_at:
+        raise ReceiptError("receipt_time_invalid")
+    if deadline_at is not None:
+        _require_times(deadline_at)
+        if queried_at >= deadline_at:
+            raise ReceiptError("receipt_time_invalid")
+    return orig
+
+
+def bind_accepted_history_receipt(
+    history_receipts: object,
+    *,
+    request: PilotSubmitRequest,
+    accepted_result: PilotSubmitResult,
+    press_times: tuple[float, ...] | list[float],
+    original_received_at: float,
+    queried_at: float,
+    received_at: float,
+    original_receipt: object = None,
+    press_deadline: object = None,
+    deadline_at: float | None = None,
+) -> ProviderReceipt:
+    """Bind a fresh post-accept history provider_receipt/v1 observation to the original acceptance.
+
+    Never fabricates bindings, timestamps or protection extensions. Any missing,
+    ambiguous, replayed, mismatched or stale observation raises ReceiptError.
+    """
+    orig = _validate_original_acceptance(
+        request=request,
+        accepted_result=accepted_result,
+        press_times=press_times,
+        original_received_at=original_received_at,
+        queried_at=queried_at,
+        original_receipt=original_receipt,
+        press_deadline=press_deadline,
+        deadline_at=deadline_at,
+    )
+    _require_times(original_received_at, queried_at, received_at)
+    if not original_received_at <= queried_at <= received_at:
+        raise ReceiptError("receipt_time_invalid")
+    if deadline_at is not None:
+        _require_times(deadline_at)
+        if received_at >= deadline_at:
+            raise ReceiptError("receipt_time_invalid")
+
+    history_row = _parse_unfiltered_receipt(history_receipts, missing_code="history_receipt_missing")
+    if any(
+        getattr(history_row, key) != getattr(orig, key)
+        for key in ("bookmaker", "leg", "fixture", "market_id", "selection_id", "outcome", "intent_id")
+    ):
+        raise ReceiptError("receipt_unbound")
+    if (
+        history_row.status != "accepted"
+        or history_row.ticket_id != orig.ticket_id
+        or type(history_row.accepted_cents) is not int
+        or history_row.accepted_cents != orig.accepted_cents
+        or history_row.accepted_odds != orig.accepted_odds
+        or history_row.accepted_at != orig.accepted_at
+        or history_row.storno_activated is not orig.storno_activated
+        or history_row.ticket_storno_deadline_at != orig.ticket_storno_deadline_at
+    ):
+        raise ReceiptError("history_receipt_mismatch")
+    if history_row.proof_ref == orig.proof_ref:
+        raise ReceiptError("history_receipt_not_fresh")
+    if not (
+        queried_at <= history_row.observed_at <= received_at
+        and orig.provider_at <= history_row.provider_at <= history_row.observed_at
+    ):
+        raise ReceiptError("receipt_time_invalid")
+    if history_row.leg == 1 and (
+        history_row.storno_activated is not True
+        or history_row.ticket_storno_deadline_at is None
+        or history_row.ticket_storno_deadline_at <= received_at
+    ):
+        raise ReceiptError("receipt_terms_invalid")
+    return history_row
 
 
 def provider_proof(row: ProviderReceipt) -> Leg1ReceiptProof | SubmissionProof:

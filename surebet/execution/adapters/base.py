@@ -2312,6 +2312,7 @@ class BaseBrowserExecutionAdapter:
     # No production receipt selector has yet been verified to bind the full
     # native tuple. Neither preparation nor network status establishes this.
     receipt_binding_verified = False
+    history_reread_verified = False
     _payout_may_blur = False
     _safe_odds_policies: frozenset[str] = frozenset()
     _submit_label_shows_stake = False  # True: the button reads "Staviť 5,00 €" and that amount must be our stake.
@@ -8451,6 +8452,125 @@ class BaseBrowserExecutionAdapter:
 
     def _complete_empty_ledger(self, ticket_id: str) -> bool:
         return complete_empty_ledger(self._driver, self._selectors, self._bookmaker, ticket_id)
+
+    def _read_accepted_ticket_history_receipts(self, reread_request: Any) -> object:
+        """Read-only hook for unfiltered history provider_receipt/v1 rows. Empty until verified."""
+        del reread_request
+        return ()
+
+    def reread_accepted_ticket(
+        self,
+        reread_request: Any,
+        *,
+        audit: Any = None,
+        now_ts: Optional[float] = None,
+    ) -> Any:
+        """Strictly read-only post-accept history re-read. Never submits, cancels, or navigates."""
+        from ..pilot_contracts import PilotSubmitRequest, PilotTicketStatusResult
+        from ..readers.accepted_ticket_reread import (
+            AcceptedTicketRereadRequest,
+            AcceptedTicketRereadResult,
+            RereadStatus,
+            verify_accepted_ticket_reread,
+            verify_ticket_status_reread,
+        )
+        from .provider_receipts import ReceiptError, _validate_original_acceptance
+
+        eff_audit = self._resolve_audit(audit)
+        leg_num: Optional[int] = None
+        leg_label: Optional[str] = None
+        if (
+            type(reread_request) is AcceptedTicketRereadRequest
+            and type(reread_request.request) is PilotSubmitRequest
+        ):
+            leg_label = reread_request.request.leg_role.value
+            leg_num = 1 if leg_label == "LEG1" else (2 if leg_label == "LEG2" else None)
+
+        def halt(code: str) -> AcceptedTicketRereadResult:
+            self._record_audit(
+                audit=eff_audit,
+                leg=leg_label,
+                state="REREAD_ACCEPTED",
+                action="read_receipt",
+                outcome="uncertain",
+                error_code=code,
+                error=code,
+                codes_only=True,
+                meta={"halt_required": True, "second_submit_attempted": False},
+            )
+            return AcceptedTicketRereadResult(
+                status=RereadStatus.UNCERTAIN_HALT,
+                halt_required=True,
+                reason_code=code,
+                bookmaker=self._bookmaker,
+                leg=leg_num,
+            )
+
+        if self.receipt_binding_verified is not True or self.history_reread_verified is not True:
+            return halt("history_reread_unverified")
+        if type(reread_request) is not AcceptedTicketRereadRequest:
+            return halt("schema_invalid")
+        if (
+            type(reread_request.request) is not PilotSubmitRequest
+            or reread_request.request.bookmaker != self._bookmaker
+        ):
+            return halt("receipt_unbound")
+        try:
+            _validate_original_acceptance(
+                request=reread_request.request,
+                accepted_result=reread_request.accepted_result,
+                press_times=reread_request.press_times,
+                original_received_at=reread_request.original_received_at,
+                queried_at=reread_request.queried_at,
+                original_receipt=reread_request.original_receipt,
+                press_deadline=reread_request.press_deadline,
+                deadline_at=reread_request.deadline_at,
+            )
+        except ReceiptError as exc:
+            return halt(exc.reason_code)
+        except (ValueError, TypeError, KeyError, ArithmeticError, RecursionError):
+            return halt("schema_invalid")
+
+        health = self.check_session_health(
+            observed_at=self._now(now_ts),
+            record_audit=True,
+            state="REREAD_ACCEPTED",
+            audit=eff_audit,
+            leg=leg_label,
+        )
+        if not health.healthy:
+            return halt("history_read_failed")
+
+        try:
+            raw = self._read_accepted_ticket_history_receipts(reread_request)
+            received_at = self._now(now_ts)
+        except Exception:
+            return halt("history_read_failed")
+
+        if type(raw) in (TicketQueryResult, PilotTicketStatusResult, TicketStatusResult):
+            res = verify_ticket_status_reread(
+                reread_request,
+                status_result=raw,
+                received_at=received_at,
+            )
+        else:
+            res = verify_accepted_ticket_reread(
+                reread_request,
+                history_receipts=raw,
+                received_at=received_at,
+            )
+        self._record_audit(
+            audit=eff_audit,
+            leg=leg_label,
+            state="REREAD_ACCEPTED",
+            action="read_receipt",
+            outcome="confirmed" if res.confirmed else "uncertain",
+            error_code=None if res.confirmed else res.reason_code,
+            error=None if res.confirmed else res.reason_code,
+            codes_only=True,
+            meta={"halt_required": res.halt_required, "second_submit_attempted": False},
+        )
+        return res
 
     def query_ticket_status(
         self,
