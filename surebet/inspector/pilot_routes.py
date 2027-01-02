@@ -69,6 +69,7 @@ from ..execution.pilot_contracts import (
     pilot_service_day,
     sanitize_latency_waterfall,
 )
+from ..execution.pilot_exec_bridge import PILOT_BROKER_MAX_CPU_PSI_AVG10
 from ..execution.pilot_outcome import OUTCOME_CATEGORIES, classify_attempt
 from ..execution.pilot_session_keeper import SessionObservation
 from ..execution.pilot_store import _SyncRead
@@ -81,6 +82,46 @@ log = logging.getLogger("surebet.inspector.pilot")
 
 PREFIX = "/api/pilot"
 PREFIX_SLASH = "/api/pilot/"
+
+_BROKER_HARD_MAX_CPU_PSI_AVG10: float = float(PILOT_BROKER_MAX_CPU_PSI_AVG10)
+_BROKER_HARD_MIN_MEM_GIB: float = 9.0
+_CLOSE_UNCONFIRMED_REASON: str = "browser_close_unconfirmed"
+
+
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    fv = float(val)
+    return fv if math.isfinite(fv) else None
+
+
+def _warm_pool_close_unconfirmed(raw_wp: Mapping[str, Any] | None) -> bool:
+    if not isinstance(raw_wp, Mapping):
+        return False
+    if str(raw_wp.get("reason") or "").strip().lower() == _CLOSE_UNCONFIRMED_REASON:
+        return True
+    browsers = raw_wp.get("browsers")
+    if isinstance(browsers, Mapping):
+        for slot in browsers.values():
+            if isinstance(slot, Mapping) and str(slot.get("last_error") or "").strip().lower() == _CLOSE_UNCONFIRMED_REASON:
+                return True
+    return False
+
+
+def _broker_resource_block_reason(
+    eb_health: Mapping[str, Any] | None,
+    raw_wp: Mapping[str, Any] | None,
+) -> str | None:
+    if _warm_pool_close_unconfirmed(raw_wp):
+        return _CLOSE_UNCONFIRMED_REASON
+    wp_reason = str(raw_wp.get("reason") or "").strip().lower() if isinstance(raw_wp, Mapping) else ""
+    psi = _finite_float(eb_health.get("cpu_psi_avg10")) if isinstance(eb_health, Mapping) else None
+    if (psi is not None and psi >= _BROKER_HARD_MAX_CPU_PSI_AVG10) or wp_reason == "cpu_psi_guard":
+        return "cpu_psi_guard"
+    mem = _finite_float(eb_health.get("mem_avail_gib")) if isinstance(eb_health, Mapping) else None
+    if (mem is not None and mem < _BROKER_HARD_MIN_MEM_GIB) or wp_reason == "mem_guard":
+        return "mem_guard"
+    return None
 
 ALLOWED_BOOKMAKERS: tuple[str, str] = ("FortunaSK", "NikeSK")
 ALLOWED_BOOKMAKER_SET: frozenset[str] = frozenset(ALLOWED_BOOKMAKERS)
@@ -2212,16 +2253,18 @@ def register_pilot_routes(
     telegram_notifier: Any = None,
     exec_client: Any = None,
     dispatcher_running: Callable[[], bool] | None = None,
+    search_running: Callable[[], bool] | None = None,
     session_max_age_sec: float = DEFAULT_SESSION_CHECK_MAX_AGE_SEC,
     clock: Callable[[], float] = time.time,
 ) -> None:
     """Register all `/api/pilot/*` authenticated endpoints on `RouteRegistry`.
 
-    `dispatcher_running` is an optional fail-closed probe wired by the caller
-    (``__main__``): it must return ``True`` only while the automatic arb
-    dispatcher thread actually runs. Missing callback, non-``True`` result or
-    an exception never count as running, so the status UI cannot show a
-    successful automation run that is not really happening.
+    `dispatcher_running` and `search_running` are optional fail-closed probes
+    wired by the caller (``__main__``): they must return ``True`` only while
+    the automatic arb dispatcher thread and ``ArbSearch`` worker really run.
+    Missing callback, non-``True`` result or an exception never count as
+    running, so the status UI cannot show a successful automation run that is
+    not really happening.
     """
     if pilot_service is None:
         raise ValueError("pilot_service je povinný")
@@ -2304,6 +2347,8 @@ def register_pilot_routes(
                     # arrives. This is a transient connection wait, NOT a pilot
                     # HALT; it is only surfaced in the status, never written back.
                     "halted": bool(res.get("halted")),
+                    "cpu_psi_avg10": _finite_float(res.get("cpu_psi_avg10")),
+                    "mem_avail_gib": _finite_float(res.get("mem_avail_gib")),
                     "warm_pool": res.get("warm_pool") if isinstance(res.get("warm_pool"), Mapping) else None,
                 }
                 exec_health_cache["ts"] = now_m
@@ -2311,7 +2356,14 @@ def register_pilot_routes(
                 return snap
         except Exception:
             pass
-        snap = {"ok": False, "exec_broker_live_allowed": False, "halted": False, "warm_pool": None}
+        snap = {
+            "ok": False,
+            "exec_broker_live_allowed": False,
+            "halted": False,
+            "cpu_psi_avg10": None,
+            "mem_avail_gib": None,
+            "warm_pool": None,
+        }
         exec_health_cache["ts"] = now_m
         exec_health_cache["data"] = snap
         return snap
@@ -2323,6 +2375,16 @@ def register_pilot_routes(
             return False
         try:
             return dispatcher_running() is True
+        except Exception:
+            return False
+
+    def _search_running_safe() -> bool:
+        # Fail closed: no callback, a non-True result or any exception means
+        # ArbSearch is NOT running. Never assume functionality.
+        if search_running is None:
+            return False
+        try:
+            return search_running() is True
         except Exception:
             return False
 
@@ -2507,55 +2569,70 @@ def register_pilot_routes(
                 return None
         return None
 
-    def _automation_status(status: Mapping[str, Any]) -> dict[str, Any]:
+    def _automation_status(
+        status: Mapping[str, Any],
+        *,
+        broker_block: str | None = None,
+    ) -> dict[str, Any]:
         """Real readiness of the automatic dispatcher, fail closed.
 
         Distinguishes a merely SAVED mode (``dry_run``/``live`` persisted in
         config) from automation that is actually prepared to run. Reuses the
         exec-broker health already fetched for this status (no extra I/O) and
-        honors HALT and the effective mode. Missing exec client, unavailable
-        broker or a not-running dispatcher never report success.
+        honors HALT, effective mode, dispatcher liveness, broker resource/close
+        blocks and ArbSearch liveness.
 
         ``health.halted=True`` from a reachable broker while the PilotStore is
         NOT halted means the broker started halted and is still waiting for its
         first store sync — a temporary connection wait ("connecting"), never a
-        pilot HALT. This read-only status path never writes anything to the DB.
+        pilot HALT. Missing dispatcher or broker/search blocks take priority
+        over "connecting". This read-only status path never writes to the DB.
         """
         disp_running = _dispatcher_running_safe()
+        srch_running = _search_running_safe()
         exec_available = bool(status.get("exec_broker_configured")) and bool(status.get("exec_broker_ok"))
         broker_halted = bool(status.get("exec_broker_halted"))
         mode = _enum_str(status.get("mode")).strip().lower()
         halted = bool(status.get("halted"))
+        saved = "DRY-RUN" if mode == "dry_run" else "LIVE"
         if halted or mode == "halted":
             state, reason, label = "halted", "halted", "Automatika zastavená chybou"
         elif mode not in ("dry_run", "live"):
             state, reason, label = "off", "mode_off", "Automatika vypnutá"
-        elif exec_available and broker_halted:
+        elif not disp_running:
+            state, reason = "saved_not_running", "dispatcher_not_running"
+            label = f"{saved} iba uložený — automatika nebeží"
+        elif not exec_available:
+            state, reason = "saved_not_running", "exec_unavailable"
+            label = f"{saved} iba uložený — automatika nebeží"
+        elif broker_block == _CLOSE_UNCONFIRMED_REASON:
+            state, reason = "saved_not_running", _CLOSE_UNCONFIRMED_REASON
+            label = f"{saved} iba uložený — ukončenie prehliadača nie je potvrdené"
+        elif broker_block == "cpu_psi_guard":
+            state, reason = "saved_not_running", "cpu_psi_guard"
+            label = f"{saved} iba uložený — ochrana zaťaženia CPU"
+        elif broker_block == "mem_guard":
+            state, reason = "saved_not_running", "mem_guard"
+            label = f"{saved} iba uložený — ochrana dostupnej pamäte RAM"
+        elif not srch_running:
+            state, reason = "saved_not_running", "search_stopped"
+            label = f"{saved} iba uložený — vyhľadávanie arbitráží nebeží"
+        elif broker_halted:
             # Reachable broker that has not yet been synced from the PilotStore
             # (it boots with halted=True). Temporary wait for connection — do not
             # confuse it with a pilot HALT and never persist it.
             state, reason, label = "connecting", "broker_sync_pending", "Čaká sa na pripojenie exekúcie"
+        elif mode == "live" and not (
+            bool(status.get("exec_broker_live_allowed")) and bool(status.get("can_enable_live"))
+        ):
+            state, reason = "saved_not_running", "live_blocked"
+            label = "LIVE iba uložený — automatika nebeží"
         else:
-            ready = disp_running and exec_available
-            if mode == "live":
-                # LIVE success additionally needs the broker's live allowance
-                # and a clear live gate; otherwise never show a successful run.
-                ready = ready and bool(status.get("exec_broker_live_allowed")) and bool(status.get("can_enable_live"))
-            if ready:
-                state, reason = "ready", None
-                label = "DRY-RUN pripravený" if mode == "dry_run" else "LIVE pripravený"
-            else:
-                state = "saved_not_running"
-                if not disp_running:
-                    reason = "dispatcher_not_running"
-                elif not exec_available:
-                    reason = "exec_unavailable"
-                else:
-                    reason = "live_blocked"
-                saved = "DRY-RUN" if mode == "dry_run" else "LIVE"
-                label = f"{saved} iba uložený — automatika nebeží"
+            state, reason = "ready", None
+            label = "DRY-RUN pripravený" if mode == "dry_run" else "LIVE pripravený"
         return {
             "dispatcher_running": disp_running,
+            "search_running": srch_running,
             "exec_available": exec_available,
             "broker_halted": broker_halted,
             "ready": state == "ready",
@@ -2626,6 +2703,7 @@ def register_pilot_routes(
                         active_vnc_cache.pop(bk, None)
         eb_health = _get_exec_broker_health()
         desired_warm, desired_reason = compute_desired_warm(status)
+        broker_block: str | None = None
         if eb_health is not None:
             status["exec_broker_configured"] = True
             status["exec_broker_ok"] = bool(eb_health.get("ok"))
@@ -2635,8 +2713,12 @@ def register_pilot_routes(
             status["exec_broker_halted"] = bool(eb_health.get("halted"))
             raw_wp = eb_health.get("warm_pool") if isinstance(eb_health.get("warm_pool"), Mapping) else None
             broker_reason = str(raw_wp.get("reason") or "").strip() if isinstance(raw_wp, Mapping) else ""
+            close_unconfirmed = status["exec_broker_ok"] and _warm_pool_close_unconfirmed(raw_wp)
+            broker_block = _broker_resource_block_reason(eb_health, raw_wp) if status["exec_broker_ok"] else None
             if not status["exec_broker_ok"]:
                 eff_wp_reason = "exec_broker_unavailable"
+            elif close_unconfirmed:
+                eff_wp_reason = _CLOSE_UNCONFIRMED_REASON
             elif broker_reason in ("cpu_psi_guard", "mem_guard", "teardown_requested"):
                 eff_wp_reason = broker_reason
             else:
@@ -2646,9 +2728,15 @@ def register_pilot_routes(
                 desired_warm=desired_warm,
                 reason=eff_wp_reason,
             )
-            if status["exec_broker_ok"] and raw_wp is not None:
+            if close_unconfirmed:
+                status["warm_pool"]["state"] = "degraded"
+            if status["exec_broker_ok"] and raw_wp is not None and not close_unconfirmed:
                 if bool(raw_wp.get("desired_warm", False)) != desired_warm:
                     _sync_warm_pool_async(status, force=False)
+            if close_unconfirmed:
+                if _CLOSE_UNCONFIRMED_REASON not in status["enable_live_blockers"]:
+                    status["enable_live_blockers"].append(_CLOSE_UNCONFIRMED_REASON)
+                status["can_enable_live"] = False
             if not status["exec_broker_ok"]:
                 if "exec_broker_unavailable" not in status["enable_live_blockers"]:
                     status["enable_live_blockers"].append("exec_broker_unavailable")
@@ -2666,7 +2754,7 @@ def register_pilot_routes(
                     desired_warm=False,
                     reason="exec_broker_not_configured",
                 )
-        status["automation"] = _automation_status(status)
+        status["automation"] = _automation_status(status, broker_block=broker_block)
         return status
 
     def _store_session_state(bookmaker: str, snapshot: Mapping[str, Any], *, owner: str | None = None,

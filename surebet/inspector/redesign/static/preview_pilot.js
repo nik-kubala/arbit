@@ -99,6 +99,7 @@ const BLOCKER_LABELS_SK = Object.freeze({
   master_env_disabled: "Živý režim je uzamknutý konfiguráciou servera (master env vypnuté).",
   exec_broker_live_disabled: "Izolovaný exec-broker má PHASE_B_LIVE_EXECUTION=0 — najprv odomkni exec-broker (Test DRY-RUN funguje).",
   exec_broker_unavailable: "Izolovaný exec-broker (surebet-exec) momentálne nebeží.",
+  browser_close_unconfirmed: "Ukončenie prehliadača nie je potvrdené.",
   halted: "Mikro-pilot je zastavený bezpečnostným spínačom — najprv potvrď zastavenie.",
   session_FortunaSK_not_logged_in: "Účet FortunaSK nie je prihlásený.",
   session_NikeSK_not_logged_in: "Účet NikeSK nie je prihlásený.",
@@ -248,6 +249,7 @@ const WARM_POOL_REASON_LABELS_SK = Object.freeze({
   vnc_login_active: "Prebieha VNC prihlásenie",
   exec_broker_unavailable: "Exec-broker nie je dostupný",
   exec_broker_not_configured: "Exec-broker nie je nakonfigurovaný",
+  browser_close_unconfirmed: "Ukončenie prehliadača nie je potvrdené",
   cpu_psi_guard: "Ochrana zaťaženia CPU (PSI)",
   mem_guard: "Ochrana dostupnej pamäte RAM",
   teardown_requested: "Ukončovanie prehliadačov",
@@ -635,7 +637,10 @@ export function deriveWarmPoolDisplay(warmPool) {
     labelValue = "Ukončujú sa…";
   } else if (effectiveState === "degraded") {
     const hardDegraded = warmBooks.length === 0
-      && (errorBooks.length > 0 || wp.reason === "exec_broker_unavailable" || wp.reason === "exec_broker_not_configured");
+      && (errorBooks.length > 0
+        || wp.reason === "exec_broker_unavailable"
+        || wp.reason === "exec_broker_not_configured"
+        || wp.reason === "browser_close_unconfirmed");
     tone = hardDegraded ? "bad" : "warn";
     labelValue = "Studený štart / Degradované";
     showRam = Boolean(ramText);
@@ -936,13 +941,34 @@ export function derivePilotMode(raw) {
   };
 }
 
+function hasWarmPoolCloseUnconfirmed(wp) {
+  if (!wp || typeof wp !== "object" || Array.isArray(wp)) return false;
+  if (String(wp.reason || "").trim().toLowerCase() === "browser_close_unconfirmed") return true;
+  const browsers = wp.browsers && typeof wp.browsers === "object" && !Array.isArray(wp.browsers)
+    ? wp.browsers
+    : null;
+  if (!browsers) return false;
+  return Object.values(browsers).some(
+    (slot) => slot && typeof slot === "object"
+      && String(slot.last_error || "").trim().toLowerCase() === "browser_close_unconfirmed",
+  );
+}
+
+function deriveWarmPoolBlockReason(wp) {
+  if (hasWarmPoolCloseUnconfirmed(wp)) return "browser_close_unconfirmed";
+  const r = String(wp?.reason || "").trim().toLowerCase();
+  if (r === "cpu_psi_guard" || r === "mem_guard") return r;
+  return null;
+}
+
 // Skutočná pripravenosť automatiky nad surovým status envelope. Fail-closed:
 // odlišuje iba ULOŽENÝ režim (dry_run/live v konfigurácii) od skutočne bežiacej
-// automatiky; chýbajúci exec klient, nedostupný broker alebo nebežiaci
-// dispatcher nikdy neukážu úspešný beh. health.halted=True z práve naštartovaného
-// brokera (čaká na prvú synchronizáciu z PilotStore) je dočasné „connecting“,
-// NIE HALT pilota. Výstup sú iba fixné krátke slovenské texty — žiadne echo
-// ľubovoľných reťazcov zo statusu (žiadne logy ani citlivé údaje).
+// automatiky; chýbajúci exec klient, nedostupný broker, nebežiaci dispatcher,
+// zastavené vyhľadávanie alebo blokácia prehliadača/CPU/RAM nikdy neukážu
+// úspešný beh. health.halted=True z práve naštartovaného brokera (čaká na prvú
+// synchronizáciu z PilotStore) je dočasné „connecting“, NIE HALT pilota.
+// Výstup sú iba fixné krátke slovenské texty — žiadne echo ľubovoľných
+// reťazcov zo statusu (žiadne logy ani citlivé údaje).
 export function deriveAutomationNotice(raw) {
   const data = raw && typeof raw === "object" ? raw : {};
   const a = data.automation && typeof data.automation === "object" && !Array.isArray(data.automation)
@@ -958,27 +984,102 @@ export function deriveAutomationNotice(raw) {
   const drySaved = (mode === "dry_run" || mode === "dry-run") && data.dry_run === true && data.live_enabled !== true;
   const liveSaved = mode === "live" && data.live_enabled === true;
   const modeActive = drySaved || liveSaved;
+  if (!modeActive) {
+    if (data.dry_run === true || mode === "dry_run" || mode === "dry-run") {
+      return { code: "saved_not_running", tone: "warn", textSk: "DRY-RUN je iba uložený — automatika nebeží." };
+    }
+    if (data.live_enabled === true || mode === "live") {
+      return { code: "saved_not_running", tone: "warn", textSk: "LIVE je iba uložený — automatika nebeží." };
+    }
+    return { code: "off", tone: "dim", textSk: "Automatika je vypnutá." };
+  }
+  const savedLabel = liveSaved ? "LIVE" : "DRY-RUN";
   const dispatcherRunning = a.dispatcher_running === true;
+  const searchRunning = a.search_running === true;
   const execAvailable = a.exec_available === true;
   const brokerHalted = a.broker_halted === true;
-  if (modeActive && execAvailable && brokerHalted) {
+  const rawReason = String(a.reason || "").trim().toLowerCase();
+  if (!dispatcherRunning || !execAvailable) {
+    return { code: "saved_not_running", tone: "warn", textSk: `${savedLabel} je iba uložený — automatika nebeží.` };
+  }
+  const wpBlock = deriveWarmPoolBlockReason(data.warm_pool);
+  const blockReason = wpBlock === "browser_close_unconfirmed" || rawReason === "browser_close_unconfirmed"
+    ? "browser_close_unconfirmed"
+    : (wpBlock === "cpu_psi_guard" || rawReason === "cpu_psi_guard"
+      ? "cpu_psi_guard"
+      : (wpBlock === "mem_guard" || rawReason === "mem_guard" ? "mem_guard" : null));
+  if (blockReason === "browser_close_unconfirmed") {
+    return {
+      code: "saved_not_running",
+      tone: "warn",
+      textSk: `${savedLabel} je iba uložený — ukončenie prehliadača nie je potvrdené.`,
+    };
+  }
+  if (blockReason === "cpu_psi_guard") {
+    return {
+      code: "saved_not_running",
+      tone: "warn",
+      textSk: `${savedLabel} je iba uložený — ochrana zaťaženia CPU.`,
+    };
+  }
+  if (blockReason === "mem_guard") {
+    return {
+      code: "saved_not_running",
+      tone: "warn",
+      textSk: `${savedLabel} je iba uložený — ochrana dostupnej pamäte RAM.`,
+    };
+  }
+  if (!searchRunning || rawReason === "search_stopped") {
+    return {
+      code: "saved_not_running",
+      tone: "warn",
+      textSk: `${savedLabel} je iba uložený — vyhľadávanie arbitráží nebeží.`,
+    };
+  }
+  if (brokerHalted) {
     // Broker beží, ale ešte nebol zosynchronizovaný z PilotStore — dočasné
     // čakanie na pripojenie, nie chyba a nie HALT.
     return { code: "connecting", tone: "warn", textSk: "Čaká sa na pripojenie exekúcie…" };
   }
-  const ready = a.ready === true && a.state === "ready" && dispatcherRunning && execAvailable && modeActive;
+  const ready = a.ready === true && a.state === "ready" && dispatcherRunning && searchRunning && execAvailable;
   if (ready) {
     return liveSaved
       ? { code: "ready", tone: "ok", textSk: "LIVE pripravený — automatika beží." }
       : { code: "ready", tone: "ok", textSk: "DRY-RUN pripravený — automatika beží." };
   }
-  if (data.dry_run === true || mode === "dry_run" || mode === "dry-run") {
-    return { code: "saved_not_running", tone: "warn", textSk: "DRY-RUN je iba uložený — automatika nebeží." };
+  return { code: "saved_not_running", tone: "warn", textSk: `${savedLabel} je iba uložený — automatika nebeží.` };
+}
+
+export function deriveConfigFeedback(patch, okMessage, status, statusError = null) {
+  const current = {
+    pilot_policy: status?.pilotPolicy?.id,
+    live_enabled: status?.liveEnabled,
+    dry_run: status?.dryRun,
+    acknowledge_halt: status?.mode?.code === "off",
+    allow_unverified_pilot: status?.allowUnverified,
+    auto_keepalive_enabled: status?.autoKeepaliveEnabled,
+    auto_relogin_enabled: status?.autoReloginEnabled,
+    active_hours_enabled: status?.activeHoursEnabled,
+  };
+  if (statusError || !Object.entries(patch || {}).every(([key, value]) => current[key] === value)) {
+    return { tone: "warn", text: "Výsledok zmeny nie je overený. Obnov stav mikro-pilota." };
   }
-  if (data.live_enabled === true || mode === "live") {
-    return { code: "saved_not_running", tone: "warn", textSk: "LIVE je iba uložený — automatika nebeží." };
+  if (patch?.dry_run === true || patch?.live_enabled === true) {
+    const auto = status?.automation;
+    const savedLabel = patch?.live_enabled === true ? "LIVE" : "DRY-RUN";
+    if (auto?.code === "ready") return { tone: "ok", text: okMessage };
+    if (auto?.code === "connecting") {
+      return { tone: "warn", text: `${savedLabel} je uložený — čaká sa na pripojenie exekúcie.` };
+    }
+    if (auto?.code === "halted") {
+      return { tone: "bad", text: "Automatika je zastavená chybou." };
+    }
+    if (auto?.code === "saved_not_running") {
+      return { tone: "warn", text: auto.textSk };
+    }
+    return { tone: "warn", text: `${savedLabel} je uložený, ale stav automatiky nie je overený.` };
   }
-  return { code: "off", tone: "dim", textSk: "Automatika je vypnutá." };
+  return { tone: "ok", text: okMessage };
 }
 
 export function normalizeSessionEntry(bookmaker, raw, nowRef = null, sessionBooks = SESSION_BOOKS) {
@@ -2743,25 +2844,13 @@ export function createPilotController({
         await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
-      const current = {
-        live_enabled: status?.liveEnabled,
-        dry_run: status?.dryRun,
-        acknowledge_halt: status?.mode?.code === "off",
-        allow_unverified_pilot: status?.allowUnverified,
-        auto_keepalive_enabled: status?.autoKeepaliveEnabled,
-        auto_relogin_enabled: status?.autoReloginEnabled,
-        active_hours_enabled: status?.activeHoursEnabled,
-        pilot_policy: status?.pilotPolicy?.id,
-      };
       const policyModeOk = actionKey !== "pilot-policy"
         || (!status?.liveEnabled && !prevLive && status?.mode?.code === prevMode);
       if (actionKey === "pilot-policy" && !statusError && status?.pilotPolicy?.id !== prevPolicyId) {
         draft = null;
         policyMessage = "";
       }
-      feedback = statusError || !policyModeOk || !Object.entries(patch).every(([key, value]) => current[key] === value)
-        ? { tone: "warn", text: "Výsledok zmeny nie je overený. Obnov stav mikro-pilota." }
-        : { tone: "ok", text: okMessage };
+      feedback = deriveConfigFeedback(patch, okMessage, status, statusError || !policyModeOk);
     } catch (err) {
       if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = actionKey === "pilot-policy" && err?.status === 409
