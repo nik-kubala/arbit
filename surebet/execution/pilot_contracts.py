@@ -140,6 +140,30 @@ PILOT_HARD_MAX_STAKE_CENTS: int = PILOT_HARD_MAX_STAKE_EUR * 100
 PILOT_HARD_DAILY_LIMIT: int = 3
 PILOT_TIMEZONE: str = "Europe/Bratislava"
 
+# The one-shot micro mandate and the repeatable pilot never share a grant.
+PILOT_POLICY_LEGACY: str = "legacy_micro/v1"
+PILOT_POLICY_V2: str = "pilot_policy/v2"
+PILOT_AUTHORIZATION_SCHEMA: str = "pilot_authorization/v2"
+PILOT_COSTS_SCHEMA: str = "pilot_costs/v2"
+PILOT_PLAN_SCHEMA: str = "pilot_plan/v2"
+PILOT_AUTHORIZATION_TTL_SEC: int = 120
+PILOT_PAGE_BALANCE_MAX_AGE_SEC: int = 60
+
+
+@dataclass(frozen=True, slots=True)
+class PilotLimits:
+    """Integer cents; a stored policy can only narrow these ceilings."""
+    total_cents: int = 2500
+    leg_cents: int = 2400
+    daily_tickets: int = 3
+    attempt_loss_cents: int = 2500
+    daily_loss_cents: int = 100_000
+    min_roi_bp: int = 100
+
+
+PILOT_V2_LIMITS = PilotLimits()
+
+
 PILOT_ACTIVE_HOURS_START_HOUR: int = 8
 PILOT_ACTIVE_HOURS_START_LOCAL: str = "08:00"
 PILOT_ACTIVE_HOURS_CUTOFF_BASE_HOUR: int = 23
@@ -1192,6 +1216,43 @@ class PilotPrepareRequest:
         return self.stake_cents // 100
 
 
+@dataclass(frozen=True, slots=True)
+class PilotPageBalance:
+    """One amount read from the bookmaker's page. Never logged, persisted or derived from BetTracker."""
+
+    bookmaker: str
+    balance_minor: int = field(repr=False)
+    observed_at: float
+    currency: str = "EUR"
+
+    def __post_init__(self) -> None:
+        if (self.bookmaker not in LIVE_CAPABILITIES or self.currency != "EUR"
+                or type(self.balance_minor) is not int or self.balance_minor < 0
+                or type(self.observed_at) not in (int, float) or not 0 < self.observed_at < math.inf):
+            raise PilotConflictError("availability_unknown")
+
+    @classmethod
+    def from_wire(cls, raw: Any) -> PilotPageBalance | None:
+        """Anything except one complete observation is unknown, never zero."""
+        if not isinstance(raw, Mapping) or set(raw) != {"bookmaker", "balance_minor", "observed_at", "currency"}:
+            return None
+        try:
+            return cls(**raw)
+        except (PilotConflictError, TypeError):
+            return None
+
+    @classmethod
+    def from_session(cls, health: SessionHealthResult) -> PilotPageBalance | None:
+        if not health.logged_in or health.status != PilotSessionStatus.LOGGED_IN or health.needs_attention:
+            return None
+        return cls.from_wire(dict(bookmaker=health.bookmaker, balance_minor=health.balance_minor,
+                                  observed_at=health.checked_at, currency=health.currency))
+
+    def covers(self, bookmaker: str, cents: int, now: float) -> bool:
+        return (self.bookmaker == bookmaker and self.balance_minor >= cents
+                and 0 <= now - self.observed_at <= PILOT_PAGE_BALANCE_MAX_AGE_SEC)
+
+
 @dataclass(frozen=True)
 class PilotPrepareResult:
     """Typed immutable response from ``PilotBookmakerAdapter.prepare_leg``."""
@@ -1208,10 +1269,14 @@ class PilotPrepareResult:
     anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE
     reason: str = ""
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+    page_balance: PilotPageBalance | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, PrepareStatus):
             raise TypeError("status must be a PrepareStatus")
+        if self.page_balance is not None and (
+                type(self.page_balance) is not PilotPageBalance or self.page_balance.bookmaker != self.bookmaker):
+            raise TypeError("page_balance must be this bookmaker's PilotPageBalance")
         validate_session_bookmaker(self.bookmaker)
         object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
         if self.live_odds is not None:
@@ -2429,6 +2494,9 @@ class KwargPilotAdapterWrapper:
         raw_meta = _first_attr(raw, "metadata", default=None)
         out_meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
         out_meta.setdefault("prepared_stake_cents", eff_prep_stake_cents)
+        page_balance = PilotPageBalance.from_wire(_first_attr(raw, "page_balance", default=None))
+        if page_balance is not None and page_balance.bookmaker != self._bookmaker:
+            page_balance = None
         return PilotPrepareResult(
             status=status,
             bookmaker=self._bookmaker,
@@ -2442,6 +2510,7 @@ class KwargPilotAdapterWrapper:
             anomaly_code=anom,
             reason=_enum_str(_first_attr(raw, "reason", default=raw_status_str.lower()), ""),
             metadata=out_meta,
+            page_balance=page_balance,
         )
 
     def submit_leg(
