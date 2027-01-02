@@ -148,7 +148,8 @@ class PilotV2(unittest.TestCase):
 
     def publish(self, h, prep, began=100.):
         h._prepare_began[prep.bookmaker] = began
-        adapter = SimpleNamespace(receipt_binding_verified=True, supervised_storno_evidence=lambda _: True)
+        adapter = SimpleNamespace(receipt_binding_verified=True, history_reread_verified=True,
+                                  supervised_storno_evidence=lambda _: True)
         return h._publish_prepare(prep.bookmaker, h._active_audit_session, prep, "warm", 0, adapter=adapter)["result"]
 
     def test_reservation_alone_authorizes_each_new_plan(self):
@@ -159,6 +160,34 @@ class PilotV2(unittest.TestCase):
             self.assertEqual(h.handle({"op": "financial_projection"})["ok"], False)
             self.assertTrue(h.handle(dict(op="finish_attempt", attempt_id=attempt))["ok"])
             self.assertIsNone(h._financial)
+
+    def test_extended_pair_can_only_cancel_the_first_fill_once(self):
+        with patch.object(sys.modules[__name__], "PAIR", ["Tipos", "Synottip"]):
+            self.plan = plan()
+            self.request.update(pair=PAIR, pilot_plan=deepcopy(self.plan))
+            self.grant_row = evidence()
+            self.write_costs(self.grant_row)
+            h = self.started()
+            h._first_accepted, h._first_limit = True, 130.
+            h._cancel_target = ("confirmed", 1200, 109.)
+            req = dict(op="cancel_leg_online", attempt_id=A, bookmaker="Tipos", dry_run=False, request=dict(
+                ticket_id="confirmed", expected_stake_cents=1200, expected_refund_cents=1200,
+                accepted_at=109., requested_at=110., event_start_at=1000., ticket_storno_deadline_at=130.))
+            calls = []
+
+            def cancel(ticket, **_):
+                calls.append(ticket)
+                raise TimeoutError
+
+            h._acquire_bookmaker = lambda *a, **k: (SimpleNamespace(cancel_leg_online=cancel), None, "warm", 0)
+            for change in (dict(bookmaker="Synottip"), dict(attempt_id=None),
+                           dict(request=dict(req["request"], ticket_id="other")),
+                           dict(request=dict(req["request"], ticket_storno_deadline_at=131.))):
+                self.assertFalse(h.handle(dict(req, **change))["ok"])
+            self.assertEqual(calls, [])
+            self.assertFalse(h.handle(req)["ok"])
+            self.assertFalse(h.handle(req)["ok"])
+            self.assertEqual(calls, ["confirmed"])
 
     def test_pilot_master_is_the_local_deployment_switch_without_a_micro_mandate(self):
         h = self.handler(PHASE_B_REQUIRE_HW_SENTINEL="0")
@@ -340,7 +369,7 @@ class PilotV2(unittest.TestCase):
         h._prepared_cache, h._submit_ready = preps.copy(), preps.copy()
         if fault == "other_odds":
             preps[PAIR[1 - index]].observed_odds = Decimal("1.50")
-        adapter = Mock(_last_owned_prepared=preps[book], receipt_binding_verified=True)
+        adapter = Mock(_last_owned_prepared=preps[book], receipt_binding_verified=True, history_reread_verified=True)
         h._acquire_bookmaker = lambda *a, pilot_guard=None: (guards.append(pilot_guard) or adapter, None, "warm", 0)
         presses, guards = [], []
 

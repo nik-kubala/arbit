@@ -170,10 +170,26 @@ class BrokerFinancial(unittest.TestCase):
         lab = self
         self.contracts = []
         self.presses = []
+        self.rereads = []
         self.reached = []
         self.queries = []
 
         class Observed(warm._FakeWarmAdapter):
+            history_reread_verified = fault != "no_reread_capability"
+
+            def reread_accepted_ticket(self, request, **_):
+                from .readers.accepted_ticket_reread import verify_accepted_ticket_reread
+                lab.rereads.append(self.bookmaker)
+                index = len(lab.rereads)
+                row = dict(self.archived, proof_ref=f"independent-history-{index}", observed_at=lab.now)
+                if fault == f"reread_mismatch{index}":
+                    row["ticket_id"] = "other"
+                if fault == f"reread_replay{index}":
+                    row = self.archived
+                if fault == f"reread_fails{index}":
+                    raise OSError
+                return verify_accepted_ticket_reread(request, history_receipts=[row], received_at=lab.now)
+
             def observed(self, result):
                 native = "fortuna-fix-1" if self.bookmaker == "FortunaSK" else "nike-fix-1"
                 self._last_owned_prepared = replace(result, _leg_identity=SimpleNamespace(event_id=native),
@@ -238,6 +254,7 @@ class BrokerFinancial(unittest.TestCase):
                                    accepted_stake_cents=None, accepted_odds=None, accepted_at=None,
                                    storno_deadline_at=None, storno_activated=None, storno_window_seconds=None)
                 if self.bookmaker == "NikeSK":
+                    self.archived = sub.provider_receipts[0].copy()
                     return sub
                 row = dict(schema="provider_receipt/v1", bookmaker="FortunaSK", leg=1, fixture="fortuna-fix-1",
                            market_id="fortuna-mkt-1", selection_id="fortuna-sel-1", outcome="over",
@@ -245,6 +262,7 @@ class BrokerFinancial(unittest.TestCase):
                            provider_at=T0, observed_at=T0, ticket_id="TKT-FortunaSK-001",
                            accepted_cents=sub.accepted_stake_cents, accepted_odds="2.10", accepted_at=T0,
                            storno_activated=True, ticket_storno_deadline_at=T0+7)
+                self.archived = row.copy()
                 if fault and fault.startswith("history") and not fault.endswith("2"):
                     self.history = row
                     return replace(sub, status=AdapterSubmitStatus.UNCERTAIN, provider_receipts=(),

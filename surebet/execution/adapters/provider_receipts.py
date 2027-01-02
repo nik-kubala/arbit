@@ -21,7 +21,7 @@ from typing import Literal
 
 from ..adapter import LegRole
 from ..pilot_contracts import (
-    PILOT_BOOKMAKERS, PilotAnomalyCode, PilotSubmitRequest, PilotSubmitResult, PilotSubmitStatus,
+    permits_leg, PilotAnomalyCode, PilotSubmitRequest, PilotSubmitResult, PilotSubmitStatus,
 )
 from ..state_machine import Leg1ReceiptProof, SubmissionProof
 
@@ -77,10 +77,9 @@ class ProviderReceipt:
                 or type(self.leg) is not int or self.leg not in (1, 2)
                 or type(self.status) is not str or self.status not in ("accepted", "rejected")):
             raise ReceiptError("schema_invalid")
-        # This version covers only the ordered pilot scope, independent of any
-        # wider rehearsal permissions. The pair is not an enablement list.
+        # Role eligibility is a ceiling. Binding still checks both native identities.
         if (not all(_identifier(getattr(self, name)) for name in (*_IDENTITY, "proof_ref"))
-                or self.bookmaker != PILOT_BOOKMAKERS[self.leg - 1]):
+                or not permits_leg(self.bookmaker, first=self.leg == 1)):
             raise ReceiptError("receipt_unbound")
         _require_times(self.provider_at, self.observed_at)
         if self.provider_at > self.observed_at:

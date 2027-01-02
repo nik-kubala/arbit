@@ -85,7 +85,8 @@ from .storno import canonical_bookmaker
 from . import pilot_settlement
 from .pilot_outcome import PRICE_LOSS_CAUSES
 from .adapters.submit_trace import PressDeadline
-from .adapters.provider_receipts import ReceiptError, bind_submit_wire, history_proof, pending_delivery
+from .adapters.provider_receipts import (ReceiptError, bind_submit_wire, history_proof, pending_delivery,
+                                         bind_accepted_history_receipt, proof_receipt)
 
 log = logging.getLogger("surebet.pilot_exec_bridge")
 
@@ -1099,7 +1100,22 @@ class UnixSocketBookmakerAdapter:
             try:
                 if not authorized:
                     raise ReceiptError("receipt_press_count")
-                return bind_submit_wire(raw, request, deadline, received_at=self._clock())
+                received = self._clock()
+                if pilot_settlement.is_v2(plan) and status != PilotSubmitStatus.REJECTED:
+                    envelope = dict(raw)
+                    reread = envelope.pop("history_reread", None)
+                    bound = bind_submit_wire(envelope, request, deadline, received_at=received)
+                    # Preserve a proven overfill as an incident. It can never authorize a hedge.
+                    if bound.accepted_cents > request.stake_cents:
+                        return bound
+                    if type(reread) is not dict or set(reread) != {"proof", "original_received_at", "queried_at"}:
+                        raise ReceiptError("history_receipt_missing")
+                    bind_accepted_history_receipt(
+                        [proof_receipt(reread["proof"])], request=request, accepted_result=bound,
+                        press_times=(bound.pressed_at,), original_received_at=reread["original_received_at"],
+                        queried_at=reread["queried_at"], received_at=received)
+                    return bound
+                return bind_submit_wire(raw, request, deadline, received_at=received)
             except (TypeError, KeyError, ValueError, ArithmeticError) as exc:
                 # Preserve observed spend for manual reconciliation. Never downgrade a
                 # malformed refusal to an authoritative negative result.
@@ -1146,7 +1162,14 @@ class UnixSocketBookmakerAdapter:
         dry_run: bool = True,
         audit: AuditStepRecorder | None = None,
     ) -> PilotCancelResult:
-        if self._bookmaker != PILOT_LEG1_BOOKMAKER or request.bookmaker != self._bookmaker:
+        plan = getattr(self, "pilot_plan", None)
+        first = PILOT_LEG1_BOOKMAKER
+        if pilot_settlement.is_v2(plan):
+            legs = plan.get("legs")
+            first = (legs[0].get("bookmaker") if type(legs) is list and len(legs) == 2
+                     and type(legs[0]) is dict else None)
+        if (self._bookmaker != first or request.bookmaker != self._bookmaker
+                or not permits_leg(self._bookmaker, first=True)):
             raise PilotUnavailableError("invalid_bookmaker", "Storno mimo prvej pilotnej nohy")
         attempt_id = audit.attempt_id if audit is not None else None
         resp = self._client.call(

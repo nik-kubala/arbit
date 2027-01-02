@@ -749,8 +749,41 @@ class DispatchRecovery(unittest.TestCase):
         self.assertEqual(result.status, PilotAttemptStatus.DRY_RUN_COMPLETE, result)
         self.assertEqual([adapters[b].prepare_calls[0]["stake_eur"] for b in PAIR], [24, 1])
         self.assertFalse(lab.presses)
+        self.assertFalse(lab.rereads)
         self.assertFalse(lab.store.pending_submits())
         self.assertIsNone(lab.store.pilot_reservation(A))
+
+    def test_new_ticket_reread_is_required_before_each_confirmation(self):
+        for fault in (None, "no_reread_capability", "reread_mismatch1", "reread_mismatch2",
+                      "reread_replay1", "reread_fails2", "lost_reread_wire"):
+            with self.subTest(fault=fault), _fixture_statuses():
+                lab = self.lab()
+                original = broker.ExecBrokerHandler.handle
+
+                def handle(h, req):
+                    out = original(h, req)
+                    if req["op"] == "submit_leg" and fault == "lost_reread_wire":
+                        out.get("result", {}).pop("history_reread", None)
+                    return out
+
+                with patch.object(broker.ExecBrokerHandler, "handle", handle):
+                    result, journal, _ = lab._socket_attempt(fault, arm_with_engine=True,
+                                                             pilot_costs=evidence(ENGINE_T0))
+                if fault == "no_reread_capability":
+                    self.assertFalse(lab.presses)
+                    self.assertFalse(lab.rereads)
+                    continue
+                count = 2 if not fault or fault.endswith("2") else 1
+                self.assertEqual(lab.presses, list(PAIR[:count]))
+                self.assertEqual(lab.rereads, lab.presses)
+                self.assertFalse(lab.queries)
+                if fault:
+                    self.assertTrue(result.halt_triggered)
+                    self.assertTrue(lab.store.get_config().halted)
+                    self.assertFalse(lab.store.get_config().live_enabled)
+                else:
+                    self.assertEqual(result.status, PilotAttemptStatus.HEDGED)
+                journal.verify_execution_integrity(result.execution_id)
 
     def test_broker_rejects_an_oversized_or_relabelled_dry_plan(self):
         lab = self.lab()

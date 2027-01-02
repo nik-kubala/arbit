@@ -73,6 +73,7 @@ from surebet.execution.adapters.submit_trace import PressClock, PressDeadline, S
 from surebet.execution.adapters.provider_receipts import (
     ReceiptError, bind_submit_wire, delivered_at, pending_delivery, proof_wire,
 )
+from surebet.execution.adapters.history_reread import AcceptedTicketRereadRequest, reread_accepted_ticket_once
 from surebet.execution.pilot_contracts import (  # noqa: E402
     NON_LIVE_BOOKMAKERS,
     PILOT_BOOKMAKERS as DEFAULT_PILOT_PAIR,
@@ -87,6 +88,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     session_blocking_reason,
     session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
+    permits_leg,
     PilotSubmitRequest,
     submit_selection_key,
 )
@@ -4105,7 +4107,8 @@ class ExecBrokerHandler:
             if result["session_health"]:
                 result["session_health"]["balance_minor"] = None  # Clients copy the health into metadata.
         # Never accept a capability asserted by a page or a prepare response.
-        binding = getattr(adapter, "receipt_binding_verified", False) is True
+        binding = (getattr(adapter, "receipt_binding_verified", False) is True
+                   and (not self._pilot_path or getattr(adapter, "history_reread_verified", False) is True))
         result["metadata"]["receipt_binding_verified"] = binding
         if not self._active_dry_run and result['ready']:
             observed = getattr(prep, 'observed_at', getattr(prep, 'prepared_at', None))
@@ -4379,6 +4382,30 @@ class ExecBrokerHandler:
             self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or "guard_stopped"
             return True
 
+    def _cancel_allowed(self, req: Mapping[str, Any]) -> bool:
+        """Under _state_lock: bind the single reversal to the live first fill."""
+        p = req.get("request")
+        if (self._active_dry_run or not self._active_attempt_id or req.get("attempt_id") != self._active_attempt_id
+                or req.get("dry_run") is not False or req.get("bookmaker") != self._pair[0]
+                or not permits_leg(self._pair[0], first=True) or not isinstance(p, Mapping)
+                or not self._first_accepted or self._cancel_started or self._cancel_target is None
+                or self._first_limit is None or self._emergency()):
+            return False
+        stake, refund = p.get("expected_stake_cents"), p.get("expected_refund_cents")
+        accepted, requested = p.get("accepted_at"), p.get("requested_at")
+        deadline, start = p.get("ticket_storno_deadline_at"), p.get("event_start_at")
+        if (type(stake) is not int or type(refund) is not int or stake != refund or stake <= 0
+                or not all(type(t) in (float, int) and 0 < t < math.inf for t in (accepted, requested, deadline, start))
+                or self._cancel_target != (p.get("ticket_id"), stake, accepted)
+                or not accepted <= requested <= time.time() < deadline <= min(start, self._first_limit)):
+            return False
+        if not self._pilot_path:
+            return not _is_dry_only_pair(self._pair)
+        if not self._committed_pilot():
+            return False
+        first = self._live_plan["pilot_plan"]["legs"][0]
+        return first["bookmaker"] == self._pair[0] and start <= first["event_start_at"]
+
     def _drain_allows(self, op: str, req: Mapping[str, Any]) -> bool:
         with self._state_lock:
             if (self._emergency() or not self.drain_active()
@@ -4402,11 +4429,7 @@ class ExecBrokerHandler:
             if book not in self._pair or not isinstance(p, Mapping):
                 return False
             if op == "cancel_leg_online":
-                deadline = p.get("ticket_storno_deadline_at")
-                return (book == self._pair[0] and req.get("dry_run") is False
-                        and self._cancel_target is not None and not self._cancel_started
-                        and self._cancel_target == (p.get("ticket_id"), p.get("expected_stake_cents"), p.get("accepted_at"))
-                        and type(deadline) in (float, int) and deadline <= self._first_limit)
+                return self._cancel_allowed(req)
             if self._pending_query is not None:
                 return self._pending_query == (book, p.get("ticket_id"), p.get("leg"), p.get("expected_stake_cents"))
             return (book == self._pair[0] and self._refund_reads < 2 and time.monotonic() < self._refund_until
@@ -4913,6 +4936,11 @@ class ExecBrokerHandler:
                 return _json_err(409, "prepare_retry_blocked", "Predchádzajúca príprava má neistý výsledok.")
             if self._stopping() and not self._drain_allows(op, req):
                 return _json_err(409, "guard_stopped", "Guard zastavil prijímanie pokusov.")
+            if not self._active_dry_run:
+                if op == "cancel_leg_online" and not self._cancel_allowed(req):
+                    return _json_err(409, "refund_unbound", "Storno nie je viazané na prijatú prvú nohu.")
+                if self._cancel_started and op in ("submit_leg", "prepare_leg", "prepare_parallel", "recheck_prepared_leg"):
+                    return _json_err(409, "storno_started", "Storno už začalo.")
             session = self._active_audit_session
             if (self._dry_plan or self._pilot_path or _is_dry_only_pair(self._pair)) and op == "prepare_parallel":
                 self._pair_prepared = True
@@ -5332,6 +5360,7 @@ class ExecBrokerHandler:
                 if not eff_dry:
                     if (getattr(adapter,'_last_owned_prepared', None) is not prep
                             or getattr(adapter, "receipt_binding_verified", False) is not True
+                            or self._pilot_path and getattr(adapter, "history_reread_verified", False) is not True
                             or getattr(prep, "bookmaker", None) != bookmaker
                             or getattr(prep, "market_id", None) != p["market_id"]
                             or getattr(prep, "selection_id", None) != p["selection_id"]
@@ -5397,6 +5426,7 @@ class ExecBrokerHandler:
                             return True
                         self._press_clock.check(deadline.press_deadline_at, deadline.journal_max_at)
                         return (getattr(adapter, "receipt_binding_verified", False) is not True
+                                or self._pilot_path and getattr(adapter, "history_reread_verified", False) is not True
                                 or getattr(adapter, "_last_owned_prepared", None) is not prep
                                 or self._financial is not None and self._financial.expired())
 
@@ -5453,8 +5483,23 @@ class ExecBrokerHandler:
                                 pending_delivery(dict(result, reason="submit_pending"), intent, deadline, time.time())
                                 result["reason"] = "submit_pending"
                             else:
-                                bound = bind_submit_wire(result, intent, deadline, received_at=time.time(), receipts=rows)
+                                received = time.time()
+                                bound = bind_submit_wire(result, intent, deadline, received_at=received, receipts=rows)
                                 result["provider_proof"] = proof_wire(bound.provider_proof)
+                                if (self._pilot_path and result["status"] in ("ACCEPTED", "CAPPED")
+                                        and bound.accepted_cents <= intent.stake_cents):
+                                    # One independent read within this submit RPC. There is no
+                                    # second query endpoint for a confirmed or mismatched ticket.
+                                    query = AcceptedTicketRereadRequest(
+                                        request=intent, accepted_result=bound, press_times=(bound.pressed_at,),
+                                        original_received_at=received, queried_at=time.time(), press_deadline=deadline)
+                                    check = reread_accepted_ticket_once(adapter, query, clock=time.time, audit=session)
+                                    if check.halt_required:
+                                        raise ReceiptError(check.reason_code)
+                                    result["history_reread"] = {
+                                        "original_received_at": received, "queried_at": query.queried_at,
+                                        "proof": proof_wire(check.provider_proof),
+                                    }
                             if deadline.leg == 1 and result["status"] in ("ACCEPTED", "CAPPED"):
                                 seconds = min(window_s, receipt_window_seconds(bookmaker))
                                 self._first_limit = min(bound.ticket_storno_deadline_at, prepared_until,
@@ -5482,7 +5527,7 @@ class ExecBrokerHandler:
                     or type(stake) is not type(refund) or stake != refund
                     or stake is not None and (type(stake) is not int or stake <= 0)):
                 return _json_err(400, "refund_alias_mismatch", "Nezhoda očakávanej istiny.")
-        if op == 'cancel_leg_online' and _is_dry_only_pair(self._pair):
+        if op == 'cancel_leg_online' and not self._pilot_path and _is_dry_only_pair(self._pair):
             return _json_err(409,'manual_only','Storno je iba manuálne.')
         if op == "cancel_leg_online":
             req_dry = bool(req.get("dry_run", True))

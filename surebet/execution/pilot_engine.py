@@ -6224,7 +6224,8 @@ class PilotEngine:
                     storno_activated=leg1_storno_activated,
                 ):
                     leg1_storno_activated = False
-                if is_dry_only_pair(pair):  # Supervised expansion: no automatic reversal.
+                if (not permits_leg(book1, first=True)
+                        or (not pilot_v2 and is_dry_only_pair(pair))):
                     leg1_storno_activated = False
                 out_st = sm.begin_storno(
                     next_cmd("begin_storno"),
