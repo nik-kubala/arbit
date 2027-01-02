@@ -15,6 +15,7 @@ import time
 
 SOURCE = Path(__file__).resolve().parent / "systemd"
 BROKER = Path("/opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-exec-broker")
+GUARD_HELPER = Path("/opt/surebet-phase-b/current/surebet/server/phase_b_guard.py")
 UNITS = Path("/etc/systemd/system")
 LOCK = Path("/run/surebetctl.lock")
 APPROVAL = Path("/run/surebet-server/live-approved")
@@ -132,7 +133,7 @@ def guard_identity():
             or prop(GUARD, "ActiveState") != "active"):
         return None
     return (approval.st_dev, approval.st_ino, approval.st_ctime_ns,
-            marker.st_dev, marker.st_ino, marker.st_ctime_ns, task.st_dev, task.st_ino)
+            marker.st_dev, marker.st_ino, marker.st_mtime_ns, task.st_dev, task.st_ino)
 
 
 def stop_generation(stack):
@@ -243,10 +244,13 @@ def abandoned(pending, own):
             continue
 
 
-def start(pending):
+def start(pending, stack):
     reject_pending_stop(pending)
     if not BROKER.is_file() or BROKER.read_bytes() != (SOURCE.parent / BROKER.name).read_bytes():
         raise SystemExit("Nezhoduje sa verzia exec brokera.")
+    helper = SOURCE.parents[3] / "surebet/server/phase_b_guard.py"
+    if not GUARD_HELPER.is_file() or GUARD_HELPER.read_bytes() != helper.read_bytes():
+        raise SystemExit("Nezhoduje sa verzia modulu riadeného zastavenia.")
     for path in (HOOK, SOCKET, SERVICE):
         target = UNITS / path
         if target.is_symlink() or not target.is_file() or target.read_bytes() != (SOURCE / path).read_bytes():
@@ -257,8 +261,16 @@ def start(pending):
         if (prop(unit, "DropInPaths") or GUARD not in prop(unit, "Requisite").split()
                 or GUARD not in prop(unit, "StopPropagatedFrom").split()):
             raise SystemExit("Neočakávané efektívne väzby alebo override exec jednotiek.")
+    if any(prop(u, "ActiveState") not in ("inactive", "failed") for u in (SOCKET, SERVICE)):
+        raise SystemExit("Pred štartom vyžadujem odstavený exec pár.")
+    # ExecStartPost hard-links the guard symlink, changing ctime. Pin its
+    # inode through the decision so even instant replacement cannot reuse it.
+    fd = os.open(ACTIVE, getattr(os, "O_PATH", os.O_RDONLY) | os.O_NOFOLLOW | os.O_NONBLOCK)
+    stack.callback(os.close, fd)
+    marker = os.fstat(fd)
     guard = guard_identity()
-    if not guard or any(prop(u, "NeedDaemonReload") != "no" for u in (GUARD, SOCKET, SERVICE)):
+    if (not guard or guard[3:5] != (marker.st_dev, marker.st_ino)
+            or any(prop(u, "NeedDaemonReload") != "no" for u in (GUARD, SOCKET, SERVICE))):
         raise SystemExit("Chýba aktívny, schválený guard s aktuálnymi jednotkami.")
     starting = False
     try:
@@ -362,7 +374,7 @@ def main(argv=None):
             elif args.action == "start":
                 if before != stop_generation(stack):
                     raise SystemExit("Medzitým prebehol STOP. Vyžaduje sa nový výslovný štart.")
-                start(pending)
+                start(pending, stack)
             else:
                 if APPROVAL.exists() or prop(GUARD, "ActiveState") not in ("inactive", "failed"):
                     raise SystemExit("Inštalácia a rollback vyžadujú odstavený zber.")

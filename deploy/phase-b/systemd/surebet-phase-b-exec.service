@@ -1,5 +1,5 @@
 [Unit]
-Description=Surebet Phase B isolated execution runtime (DISABLED by default; gated by master kill-switch)
+Description=Surebet Phase B preflight only (no execution; disabled by default)
 # Väzba na stráž zdrojov proxmox2: ak Guard STOP zastaví pri MemAvailable < 8 GiB, systemd okamžite zastaví Phase B.
 BindsTo=surebet-server-collection-guard.service
 After=network-online.target surebet-server-collection-guard.service
@@ -10,7 +10,7 @@ ConditionPathExists=/etc/surebet-phase-b/proxy.json
 ConditionPathExists=/etc/surebet-phase-b/kill-switch/live-armed
 
 [Service]
-Type=simple
+Type=oneshot
 Slice=surebet-phase-b.slice
 User=surebet-exec
 Group=surebet-exec
@@ -21,9 +21,7 @@ Environment=PHASE_B_LIVE_EXECUTION=0
 Environment=PHASE_B_EXECUTION_MODE=dry-run
 Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0
 Environment=PREFILL_PROXY_FAIL_CLOSED=1
-Environment=PHASE_B_REQUIRE_HW_SENTINEL=1
-Environment=PHASE_B_HW_SENTINEL_PATH=/run/surebet-phase-b-hw/hw-killswitch-present
-Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=12
+Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=9
 Environment=PHASE_B_BOOKMAKERS=fortuna,nike,tipos,synottip,stake,tipsport,monacobet
 Environment=PYTHONPATH=/opt/surebet-phase-b/current
 Environment=PYTHONUNBUFFERED=1
@@ -34,10 +32,10 @@ Environment=XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config
 Environment=XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache
 EnvironmentFile=/etc/surebet-phase-b/phase-b.env
 
-# Dvojitá preflight brána pred spustením: prísne fail-closed proxy (všetky povinné SK) + viacnásobný master kill-switch + 11 GiB MemAvailable.
+# Preflight: proxy, master kill-switch, MemAvailable ≥ 9 GiB a CPU PSI some avg10 < 35 %.
 ExecStartPre=/opt/surebet-phase-b/bin/phase-b-proxy-guard.sh --config /etc/surebet-phase-b/proxy.json --require-bookmakers ${PHASE_B_BOOKMAKERS}
 ExecStartPre=/opt/surebet-phase-b/bin/phase-b-kill-switch-check.sh --mode=live
-ExecStart=/opt/surebet-phase-b/bin/phase-b-exec-entrypoint.sh
+ExecStart=/opt/surebet-phase-b/bin/phase-b-exec-entrypoint.sh --preflight-only
 
 # Žiadny automatický reštart: pád pri exekúcii (UNCERTAIN) nesmie nikdy spustiť opakované podanie.
 Restart=no
@@ -81,8 +79,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 RuntimeDirectory=surebet-phase-b
 RuntimeDirectoryMode=0750
-# /run/surebet-phase-b-hw je iba na čítanie (vlastní root:surebet-exec 0750, mimo RuntimeDirectory).
-ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b -/run/surebet-phase-b-hw
+ReadOnlyPaths=/etc/surebet-phase-b /opt/surebet-phase-b
 ReadWritePaths=/var/lib/surebet-phase-b /run/surebet-phase-b
 InaccessiblePaths=/var/lib/surebet-server /etc/surebet-server /run/surebet-server /opt/surebet-server
 LogRateLimitIntervalSec=30s

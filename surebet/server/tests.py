@@ -60,7 +60,8 @@ def test_collection_headroom() -> None:
             out = io.StringIO()
             wire = MagicMock()
             with contextlib.redirect_stderr(out), contextlib.redirect_stdout(out), \
-                    patch.object(guard, "APPROVAL", approval), patch.object(guard.sys, "argv", ["guard", *args]), \
+                    patch.object(guard, "APPROVAL", approval), patch.object(guard, "EXEC_ACTIVE", marker), \
+                    patch.object(guard.sys, "argv", ["guard", *args]), \
                     patch.dict(guard.os.environ, {"NOTIFY_SOCKET": "/unused"}), \
                     patch.object(guard, "read_sample", side_effect=samples), \
                     patch.object(guard.time, "sleep") as sleep, patch.object(guard.socket, "socket", return_value=wire):
@@ -69,6 +70,15 @@ def test_collection_headroom() -> None:
                 [call.args[0] for call in wire.__enter__.return_value.sendall.call_args_list]
 
         healthy = sample()
+        marker = proc / "active"
+        marker.symlink_to(f"/proc/{guard.os.getpid()}/task")
+        assert run_guard([healthy], ("--check",))[0] == 0
+        assert marker.is_symlink()
+        assert run_guard([healthy, sample(ram=8 * 1024**2 - 1)])[0] == 1
+        assert not marker.is_symlink(), "Guard STOP musí uzavrieť prijímanie ešte pred ukončením."
+        marker.symlink_to("/proc/1/task")
+        assert run_guard([healthy, OSError()])[0] == 1
+        assert marker.is_symlink(), "Cudziu generáciu nesmie odstrániť."
         cpu = sample(cpu=42)
         mem = sample(mem=3)
         for pressure, count, reason in ((cpu, 8, "CPU PSI"), (mem, 3, "memory PSI")):
@@ -93,7 +103,10 @@ def test_collection_headroom() -> None:
         assert not approval.exists()
 
         for path, invalid in (("pressure/cpu", "some avg10=nan"), ("pressure/memory", "some avg10=inf"),
-                              ("meminfo", "MemTotal: 33554432 kB"), ("vmstat", "pswpout -1")):
+                              ("meminfo", "MemTotal: 33554432 kB"), ("vmstat", "pswpout -1"),
+                              ("meminfo", "MemAvailable: 9999999 B"),
+                              ("meminfo", "MemAvailable: 9999999 kB\nMemAvailable: 2 kB"),
+                              ("pressure/cpu", "some avg10=1 avg10=99")):
             def unreadable():
                 sample()
                 (proc / path).write_text(invalid)
