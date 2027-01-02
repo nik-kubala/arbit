@@ -61,7 +61,7 @@ const PILOT_POLICY_SPECS = Object.freeze({
       Object.freeze({ key: "daily_per_book", labelSk: "Denný limit", valueSk: "3 tikety na stávkovku denne" }),
       Object.freeze({ key: "min_roi", labelSk: "Min. čisté ROI", valueSk: "1 % ROI" }),
       Object.freeze({ key: "max_loss", labelSk: "Max strata na pokus", valueSk: "25 € strata/pokus" }),
-      Object.freeze({ key: "daily_cap", labelSk: "Denný strop", valueSk: "1000 €/deň" }),
+      Object.freeze({ key: "daily_cap", labelSk: "Denný limit straty", valueSk: "1000 €/deň" }),
       Object.freeze({ key: "min_confidence", labelSk: "Min. dôvera", valueSk: "60 % dôvera" }),
       Object.freeze({ key: "active_hours", labelSk: "Aktívne hodiny", valueSk: PILOT_POLICY_V2_LIMITS.activeHoursLabelSk }),
     ]),
@@ -1709,6 +1709,10 @@ export function normalizePilotStatus(raw) {
     sessionBooks, skBooks, liveBooks, autoReloginBooks, bookLabels, incompletePolicy,
     pilotPolicy,
     livePolicy: data.live_policy, enabledBooks,
+    ticketsToday: Object.fromEntries(liveBooks.flatMap(book => {
+      const count = data.pilot_tickets_today?.[book];
+      return Number.isSafeInteger(count) && count >= 0 ? [[book, count]] : [];
+    })),
     legRoles: data.leg_roles || {},
     dailyLimit,
     maxStakeEur,
@@ -4107,6 +4111,7 @@ export function createPilotController({
           return h('div',{'data-policy-book':book},
             h('label',h('input',{type:'checkbox',checked:row.enabled,onchange:e=>change(row,'enabled',e.target.checked)}),label,
               st.legRoles[book] === 'LEG2_ONLY' ? h('span',{class:'pill warn'},'Iba 2. noha') : null),
+            isV2 ? h('span',{class:'muted'},`Dnes: ${st.ticketsToday[book] ?? '–'} / ${st.livePolicy.books[book].daily}`) : null,
             field(row,'daily','Denne',1,maxDaily), field(row,'max_eur','Spolu €',2,maxTotal),field(row,'exposure_eur','Expozícia €',0,maxExposure));
         }),
         h('button',{type:'submit',class:'btn primary'},'Uložiť limity'),h('button',{type:'button',onclick:()=>{draft=null; policyMessage=''; notify();}},'Zahodiť zmeny'))),
@@ -4178,7 +4183,7 @@ export function createPilotController({
       id: "p-pl-active-hours",
       "data-pilot-control": "active-hours",
       checked: activeHoursEnabled,
-      disabled: Boolean(busyAction) || !verified,
+      disabled: policy.isV2 || Boolean(busyAction) || !verified,
       onchange: (e) => toggleActiveHours(Boolean(e.target.checked)),
     });
     activeHoursCheckbox.checked = Boolean(activeHoursEnabled);

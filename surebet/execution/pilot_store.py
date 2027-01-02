@@ -1089,7 +1089,7 @@ class PilotStore:
         next_open_ts = float(win["next_open_ts"])
         in_window = bool(start_ts <= now_ts < cutoff_ts)
         return {
-            "enabled": bool(cfg.active_hours_enabled),
+            "enabled": cfg.pilot_policy == PILOT_POLICY_V2 or bool(cfg.active_hours_enabled),
             "timezone": PILOT_TIMEZONE,
             "service_day": sd,
             "start_local": start_local,
@@ -1331,7 +1331,7 @@ class PilotStore:
                 "keepalive_interval_sec": cfg.keepalive_interval_sec,
                 "keepalive_stagger_sec": PILOT_KEEPALIVE_STAGGER_SEC,
                 "relogin_cooldown_sec": PILOT_RELOGIN_COOLDOWN_SEC,
-                "active_hours_enabled": cfg.active_hours_enabled,
+                "active_hours_enabled": cfg.pilot_policy == PILOT_POLICY_V2 or cfg.active_hours_enabled,
                 "active_hours": active_hours,
                 "halted": cfg.halted,
                 "halted_code": cfg.halted_code,
@@ -1547,6 +1547,9 @@ class PilotStore:
                 new_relogin = cfg.auto_relogin_enabled if req_relogin is None else req_relogin
                 new_ka_interval = cfg.keepalive_interval_sec if req_ka_interval is None else req_ka_interval
                 new_active_hours = cfg.active_hours_enabled if req_active_hours is None else req_active_hours
+                if (req_policy or cfg.pilot_policy) == PILOT_POLICY_V2 and req_active_hours is False:
+                    raise PilotValidationError("invalid_field", "Pilot v2 vyžaduje aktívne hodiny.",
+                                               extra={"fields": ["active_hours_enabled"]})
 
                 if req_ack is True:
                     if cfg.halted and self._session_action_active_tx():
@@ -3297,7 +3300,7 @@ class PilotStore:
             or is_pilot_env_live_allowed(self._env)
             or cfg.live_enabled
         )
-        if must_enforce_active_hours and cfg.active_hours_enabled:
+        if cfg.pilot_policy == PILOT_POLICY_V2 or (must_enforce_active_hours and cfg.active_hours_enabled):
             ah = self._active_hours_state_tx(cfg, ts)
             if not ah["in_window"]:
                 raise PilotPreconditionError(

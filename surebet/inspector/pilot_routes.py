@@ -1192,8 +1192,8 @@ def _normalize_status_response(
         "daily_limit": HARD_DAILY_LIMIT,
         "pilot_policy": policy,
         "pilot_policy_limits": asdict(PILOT_V2_LIMITS) if v2 else None,
-        "pilot_tickets_today": {book: counts[book] for book in LIVE_CAPABILITIES
-                                if type(counts) is dict and type(counts.get(book)) is int and counts[book] >= 0},
+        "pilot_tickets_today": {book: counts.get(book, 0) for book in LIVE_CAPABILITIES
+                                if type(counts) is dict and type(counts.get(book, 0)) is int and counts.get(book, 0) >= 0},
         "max_stake_eur": PILOT_V2_LIMITS.total_cents // 100 if v2 else max_stake_eur,
         "hard_max_stake_eur": PILOT_V2_LIMITS.total_cents // 100 if v2 else HARD_MAX_STAKE_EUR,
         "whole_euro_only": True,
@@ -2657,6 +2657,12 @@ def register_pilot_routes(
             access_check=_access_stopped,
         )
         if policy:
+            if status["pilot_policy"] == PILOT_POLICY_V2:
+                # Project the hard ceilings without overwriting the stored legacy policy.
+                policy = copy.deepcopy(policy)
+                for limits in policy["books"].values():
+                    limits["daily"] = min(limits["daily"], PILOT_V2_LIMITS.daily_tickets)
+                    limits["max_eur"] = min(limits["max_eur"], PILOT_V2_LIMITS.total_cents // 100)
             status['live_policy'] = policy
             status['enabled_books'] = raw['enabled_books']
             status.pop('daily_limit', None)

@@ -3715,6 +3715,7 @@ describe("Pilot policy v2 UI & standalone config switching", () => {
             live_books: ["FortunaSK", "NikeSK"],
             enabled_books: ["FortunaSK", "NikeSK"],
             live_policy: baseLivePolicy,
+            pilot_tickets_today: { FortunaSK: 2, NikeSK: 0 },
           });
         }
         if (url === "/api/pilot/live-policy" && init.method === "POST") {
@@ -3733,6 +3734,9 @@ describe("Pilot policy v2 UI & standalone config switching", () => {
     const policySec = attr(root, "data-policy", "live");
     assert.ok(policySec);
     assert.doesNotMatch(policySec.textContent, /Týždeň 1|Týždeň 4/);
+    assert.match(attr(policySec, "data-policy-book", "FortunaSK").textContent, /Dnes: 2 \/ 3/);
+    assert.match(attr(policySec, "data-policy-book", "NikeSK").textContent, /Dnes: 0 \/ 3/);
+    assert.notEqual(attr(root, "id", "p-pl-active-hours").getAttribute("disabled"), null);
 
     const numberInputs = policySec.findAll((e) => e.tagName === "INPUT" && e.attrs.type === "number");
     assert.deepEqual(

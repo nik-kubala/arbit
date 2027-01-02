@@ -343,6 +343,18 @@ class Evidence(Lab):
 
 
 class Selection(Lab):
+    def test_v2_cannot_inherit_or_request_overnight_dry_bypass(self):
+        self.store.update_config({"pilot_policy": PILOT_POLICY_LEGACY, "active_hours_enabled": False})
+        status = self.store.update_config({"pilot_policy": PILOT_POLICY_V2, "mode": "dry_run"}, env={})
+        self.assertTrue(status["active_hours"]["enabled"])
+        with self.assertRaises(PilotValidationError):
+            self.store.update_config({"active_hours_enabled": False})
+        stakes = [dict(bookmaker=b, planned_cents=100) for b in PAIR]
+        self.refuse("outside_active_hours", self.store.reserve_attempt,
+                    attempt_id="dry_night", execution_id="night", mode="DRY_RUN", started_at=T0 - 5 * 3600,
+                    match_name="", sport="soccer", market="h2h", unverified_pilot_override=False,
+                    pair=PAIR, decision=("opp", None, stakes), enforce_active_hours=False)
+
     def test_version_is_durable_and_never_arms(self):
         status = self.store.build_status()
         self.assertEqual((status["pilot_policy"], status["live_enabled"]), (PILOT_POLICY_V2, False))
