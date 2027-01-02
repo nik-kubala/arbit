@@ -2553,21 +2553,29 @@ class _WarmBrowserPoolManager:
         for bk in WARM_ALL_BOOKMAKER_ORDER:
             slot = self._slots[bk]
             include_extra = bk in WARM_BOOKMAKER_ORDER or bk in logged_set or bk in extra_include
-            with slot.lock:
-                if self._refresh_slot_liveness_locked(slot):
-                    slot.rss_mib = self._measure_slot_rss_locked(slot)
-                if not include_extra and slot.state == "off":
-                    continue
-                if bk not in visible_bks:
-                    visible_bks.append(bk)
-                snap = slot.snapshot()
-                if account_access_stopped(bk) and slot.state == "ready":
-                    snap.update(state="error", last_error="access_stop")
-                if self._close_failed and slot.state != "off":
-                    snap.update(state="error", last_error=CLOSE_UNCONFIRMED)
-                browsers[bk] = snap
-                if snap["rss_mib"] is not None:
-                    rss_vals.append(float(snap["rss_mib"]))
+            # A different browser may be waiting for navigation or shutdown.
+            # A contested slot cannot prove readiness or safe cleanup.
+            if not slot.lock.acquire(blocking=False):
+                snap = _ManagedBrowserSlot(bk).snapshot()
+                snap["state"] = "warming"
+            else:
+                try:
+                    if self._refresh_slot_liveness_locked(slot):
+                        slot.rss_mib = self._measure_slot_rss_locked(slot)
+                    snap = slot.snapshot()
+                finally:
+                    slot.lock.release()
+            if not include_extra and snap["state"] == "off":
+                continue
+            if bk not in visible_bks:
+                visible_bks.append(bk)
+            if account_access_stopped(bk) and snap["state"] in ("warming", "ready"):
+                snap.update(state="error", last_error="access_stop")
+            if self._close_failed and snap["state"] != "off":
+                snap.update(state="error", last_error=CLOSE_UNCONFIRMED)
+            browsers[bk] = snap
+            if snap["rss_mib"] is not None:
+                rss_vals.append(float(snap["rss_mib"]))
 
         eligible_bks = _warm_order(logged_in)
         all_states = [browsers[bk]["state"] for bk in visible_bks if bk in browsers]

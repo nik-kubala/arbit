@@ -242,6 +242,35 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
         )
         return pool, mem_p, launch_log, close_log
 
+    def test_warm_status_does_not_wait_for_unrelated_launch(self):
+        with tempfile.TemporaryDirectory() as td:
+            pool, _, _, _ = self._make_pool_env(Path(td), mem_gib=13)
+            held, release, completed = threading.Event(), threading.Event(), threading.Event()
+            state = {}
+            def launch():
+                with pool._slots["Synottip"].lock:
+                    held.set()
+                    release.wait(5)
+            def observe():
+                state.update(pool.warm_status(include_bookmakers=("Synottip",)))
+                completed.set()
+            pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK"])
+            holder, observer = threading.Thread(target=launch), threading.Thread(target=observe)
+            holder.start()
+            try:
+                self.assertTrue(held.wait(2))
+                observer.start()
+                self.assertTrue(completed.wait(1), "health waited for a bookmaker's launch lock")
+                self.assertEqual(state["browsers"]["FortunaSK"]["state"], "ready")
+                self.assertEqual(state["browsers"]["Synottip"]["state"], "warming")
+                self.assertIsNone(state["browsers"]["Synottip"]["parked_url"])
+            finally:
+                release.set()
+                holder.join(3)
+                if observer.ident is not None:
+                    observer.join(3)
+                pool.warm_teardown(reason="test_end")
+
     def test_ram_thresholds_10_2_admit_9_5_shed_and_9_hard_floor(self) -> None:
         self.assertEqual(self.mod.WARM_ADMIT_MIN_MEM_GIB, 10.2)
         self.assertEqual(self.mod.WARM_SLOT3_MIN_MEM_GIB, 10.2)
