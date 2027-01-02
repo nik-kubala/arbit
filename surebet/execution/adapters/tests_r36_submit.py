@@ -77,7 +77,8 @@ class AmountTests(unittest.TestCase):
         self.assertNotEqual(core.status, PrepareStatus.READY)
         with tempfile.TemporaryDirectory() as tmp:
             fortuna, nike = MockPilotAdapter("FortunaSK"), MockPilotAdapter("NikeSK", prepare_status=core.status)
-            engine, store, journal, *_ = _setup_live_engine(tmp, fortuna=fortuna, nike=nike)
+            engine, store, journal, _, _, ledger = _setup_live_engine(tmp, fortuna=fortuna, nike=nike)
+            self.addCleanup(ledger.close)
             self.addCleanup(store.close)
             self.addCleanup(journal.close)
             engine.execute_opportunity(_make_opp(), now_ts=T0)

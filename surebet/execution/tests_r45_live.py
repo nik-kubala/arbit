@@ -113,8 +113,10 @@ class LivePolicyTests(unittest.TestCase):
         from .pilot_ledger import _CANON_TO_BT_BOOK
         for a,b in combinations(LIVE_CAPABILITIES,2):
             with self.subTest(pair=(a,b)), sim._tmp_root() as tmp:
-                engine,store,_,_,_,ledger = sim._setup_live_engine(tmp, arm_live=False,with_real_ledger_and_telegram=True)
+                engine,store,journal,_,_,ledger = sim._setup_live_engine(tmp, arm_live=False,with_real_ledger_and_telegram=True)
                 self.addCleanup(store.close)
+                self.addCleanup(journal.close)
+                self.addCleanup(ledger.close)
                 store.set_live_policy(self.policy)
                 for book, slug in _CANON_TO_BT_BOOK.items():
                     if slug not in ('fortuna','nike'):
