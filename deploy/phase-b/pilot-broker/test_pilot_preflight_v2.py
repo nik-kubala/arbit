@@ -114,7 +114,7 @@ class PilotV2(unittest.TestCase):
         self.claims.append((phase, intent))
         return self.claim
 
-    def handler(self, **env):
+    def handler(self, *, real_adapters=False, **env):
         pool = Mock()
         pool.check_host_guard.return_value = (True, "", "")
         pool.has_unconfirmed_close.return_value = False
@@ -123,6 +123,8 @@ class PilotV2(unittest.TestCase):
         pool._slots = {b: SimpleNamespace(adapter=1, relay_cm=1, warmed_at=121.) for b in PAIR}
         h = broker.ExecBrokerHandler(browser_manager=pool, lock_file="", env=dict(
             {"PHASE_B_LIVE_EXECUTION": "1", fp.PILOT_DB_ENV: "/offline/pilot.sqlite3"}, **env))
+        if not real_adapters:
+            h._pilot_pair_ready = lambda pair: list(pair) == PAIR
         h._audit_store = Mock()
         h._audit_store.start_attempt.return_value.attempt_dir = "offline"
         h._slot_tab_count = lambda _: 1
@@ -214,6 +216,48 @@ class PilotV2(unittest.TestCase):
                 self.assertFalse(h.handle({"op": "health"})["exec_broker_live_allowed"])
         fp.PILOT_COSTS_FILE.unlink()
         self.assertFalse(h.handle({"op": "health"})["exec_broker_live_allowed"])
+
+    def test_unverified_production_adapters_cannot_advertise_quote_or_start_live(self):
+        h = self.handler(real_adapters=True)
+        health = h.handle({"op": "health"})
+        costs = h.handle(dict(op="pilot_costs", pair=PAIR, market_id=MARKET))
+        admission = h.handle(self.request)
+        self.assertEqual((health["exec_broker_live_allowed"], costs["ok"], admission["ok"]),
+                         (False, False, False))
+        self.assertIsNone(h._active_attempt_id)
+
+    def test_live_requires_verified_history_on_both_legs_and_final_refund_on_first(self):
+        from surebet.execution import adapters, state_machine
+        from surebet.execution.adapters.base import BaseBrowserExecutionAdapter
+
+        class Verified(BaseBrowserExecutionAdapter):
+            receipt_binding_verified = history_reread_verified = True
+
+            def _read_accepted_ticket_history_receipts(self, request):
+                raise AssertionError("health cannot contact a bookmaker")
+
+        first, second = [type(b, (Verified,), dict(BOOKMAKER=b)) for b in PAIR]
+        classes = dict(zip(PAIR, (first, second)))
+        h = self.handler(real_adapters=True)
+        with patch.dict(adapters.ACTIVE_ADAPTER_CLASSES, classes, clear=True), patch.object(
+                state_machine, "_FINAL_CREDIT_STATUSES", frozenset({(PAIR[0], "ledger_credit", "credited")})):
+            self.write_costs(self.row, evidence(pair=PAIR[::-1]))
+            health = h.handle({"op": "health"})
+            self.assertEqual(health.get("pilot_live_pairs"), [PAIR])
+            self.assertTrue(health["exec_broker_live_allowed"])
+            for cls, attr, value in ((first, "receipt_binding_verified", 1),
+                                     (second, "history_reread_verified", False),
+                                     (second, "_read_accepted_ticket_history_receipts",
+                                      BaseBrowserExecutionAdapter._read_accepted_ticket_history_receipts),
+                                     (first, "cancel_leg_online", None), (first, "BOOKMAKER", PAIR[1]),
+                                     (state_machine, "_FINAL_CREDIT_STATUSES", frozenset())):
+                with self.subTest(attr=attr), patch.object(cls, attr, value):
+                    self.assertFalse(h.handle({"op": "health"})["exec_broker_live_allowed"])
+                    self.assertFalse(h.handle(self.request)["ok"])
+            with patch.object(broker, "account_access_stopped", side_effect=lambda b: b == PAIR[1]):
+                self.assertFalse(h.handle({"op": "health"})["exec_broker_live_allowed"])
+            self.write_costs(evidence(pair=PAIR[::-1]))
+            self.assertFalse(h.handle({"op": "health"})["exec_broker_live_allowed"])
 
     def test_exact_pilot_admission_boundary_without_host_defaults(self):
         self.psi = Decimal("34.999")

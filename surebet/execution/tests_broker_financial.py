@@ -340,6 +340,8 @@ class BrokerFinancial(unittest.TestCase):
             env[broker.financial_preflight.PILOT_DB_ENV] = str(self.source.pilot_path.resolve())
         h = broker.ExecBrokerHandler(browser_manager=pool, lock_file="", audit_dir=root / "audit", env=env)
         if pilot_costs is not None:
+            # The simulated pair is provisioned. The actual slot is checked again after preparation.
+            h._pilot_pair_ready = lambda pair: tuple(pair) == tuple(self.pair)
             h._pilot_route_clear = lambda book, browser: book in self.pair
         self.addCleanup(h.cleanup_all)
         store = self.enterContext(warm.PilotStore(root / "state", env=env, clock=lambda: T0))

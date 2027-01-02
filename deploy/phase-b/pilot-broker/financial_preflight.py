@@ -487,25 +487,25 @@ def _cost_rows():
     return table["entries"]
 
 
-def pilot_costs_available(now):
-    """Require at least one current, unambiguous entry. Recheck the exact plan separately."""
+def pilot_cost_pairs(now):
+    """Current ordered pairs only. Recheck the exact market and plan separately."""
     try:
         from surebet.execution.live_policy import valid_pair
         from surebet.execution.pilot_micro import PilotTariff
-        current = False
+        current = set()
         seen = set()
         for row in _cost_rows():
             tariff = PilotTariff.from_wire(row).wire
             pair = tuple(tariff["pair"])
             key = pair, tariff["market_id"]
             if key in seen:
-                return False
+                return ()
             seen.add(key)
             if valid_pair(pair, "LIVE") and tariff["observed_at"] <= now < tariff["expires_at"]:
-                current = True
-        return current
+                current.add(pair)
+        return tuple(sorted(current))
     except Exception:
-        return False
+        return ()
 
 
 def pilot_costs(pair, market_id, now):

@@ -188,6 +188,14 @@ def credit_finality(bookmaker: str, source: str, status: str | None) -> CreditFi
     return CreditFinality.UNKNOWN
 
 
+def supports_final_refund(bookmaker: str) -> bool:
+    """Whether an independent source can ever prove final credit for this first leg."""
+    return any(book == bookmaker and source in ALLOWED_LEDGER_REFUND_SOURCES
+               and type(status) is str and bool(status.strip())
+               and credit_finality(book, source, status) is CreditFinality.FINAL
+               for book, source, status in _FINAL_CREDIT_STATUSES)
+
+
 @dataclass(frozen=True)
 class CancellationProof:
     """Explicit provider-level proof that the Leg 1 ticket was cancelled."""

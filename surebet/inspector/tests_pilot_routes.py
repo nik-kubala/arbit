@@ -4969,6 +4969,7 @@ class PilotRoutesTest(unittest.TestCase):
 
             writer = _Writer()
             arb = _make_arb(_Clock(now), writer=writer)
+            arb._incorrect_match_journal_path = str(root / "incorrect-match-journal.sqlite3")
             arb.run_once = lambda: 0.0  # type: ignore[method-assign]
             auth_file = root / "setup_owner.sha256"
             _write_auth(auth_file)

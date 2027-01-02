@@ -3647,15 +3647,37 @@ class ExecBrokerHandler:
     def _attempt_stop(self):
         return self._stopping() and not self._pilot_draining()
 
-    def _pilot_available(self):
-        if (not self._pilot_path or self._halted_snapshot() or self._close_blocked()
-                or not financial_preflight.pilot_admission_clear(os.environ if self._env is None else self._env)
-                or not financial_preflight.pilot_costs_available(time.time())):
+    @staticmethod
+    def _pilot_pair_ready(pair):
+        """Local adapter ceiling only. Never open a page or trust a capability from RPC."""
+        from surebet.execution.adapters import ACTIVE_ADAPTER_CLASSES, BaseBrowserExecutionAdapter
+        from surebet.execution.state_machine import supports_final_refund
+        if (_is_dry_only_pair(pair) or any(account_access_stopped(b) for b in pair)
+                or not supports_final_refund(pair[0])):
             return False
-        if self._pilot_path.startswith("unix:"):
+        for book in pair:
+            cls = ACTIVE_ADAPTER_CLASSES.get(book)
+            if (not isinstance(cls, type) or not issubclass(cls, BaseBrowserExecutionAdapter)
+                    or cls.BOOKMAKER != book or cls.receipt_binding_verified is not True
+                    or cls.history_reread_verified is not True or not callable(cls.submit_leg)
+                    or not callable(cls.reread_accepted_ticket)
+                    or not callable(cls._read_accepted_ticket_history_receipts)
+                    or cls._read_accepted_ticket_history_receipts
+                    is BaseBrowserExecutionAdapter._read_accepted_ticket_history_receipts):
+                return False
+        first = ACTIVE_ADAPTER_CLASSES[pair[0]]
+        return callable(first.cancel_leg_online) and callable(first.supervised_storno_evidence)
+
+    def _pilot_live_pairs(self):
+        if (not self._pilot_path or self._halted_snapshot() or self._close_blocked()
+                or not financial_preflight.pilot_admission_clear(os.environ if self._env is None else self._env)):
+            return []
+        pairs = [list(pair) for pair in financial_preflight.pilot_cost_pairs(time.time())
+                 if self._pilot_pair_ready(pair)]
+        if pairs and self._pilot_path.startswith("unix:"):
             from surebet.execution.pilot_authority import available
-            return available(self._pilot_path)
-        return self._env is not None
+            return pairs if available(self._pilot_path) else []
+        return pairs if self._env is not None else []
 
     def _financial_clear(self):
         if self._attempt_stop() or not _is_broker_live_allowed(self._env):
@@ -4332,8 +4354,6 @@ class ExecBrokerHandler:
                     int(getattr(client, "_broken_elapsed_ms", 0) or 0),
                 )
 
-            if not self._active_dry_run and bookmaker in NON_LIVE_BOOKMAKERS:
-                adapter._live_bound = True
             adapter.r45_diagnostics = {}
             prep = _prepare(adapter)
             lost = _broken_result(adapter, drv)
@@ -4553,17 +4573,21 @@ class ExecBrokerHandler:
                     or not all(type(b) is str for b in pair) or not valid_pair(tuple(pair), "LIVE")
                     or type(market) is not str or not 0 < len(market) <= 512):
                 return _json_err(400, "schema_invalid", "Neplatná požiadavka na náklady.")
+            if self._pilot_path and not self._pilot_pair_ready(pair):
+                return _json_err(409, "adapter_unverified", "Chýba overenie podania alebo storna.")
             try:
                 return {"ok": True, "evidence": financial_preflight.pilot_costs(pair, market, time.time()).wire}
             except financial_preflight.PreflightDenied as exc:
                 return _json_err(409, exc.reason_code, "Náklady pre túto dvojicu a trh nie sú doložené.")
 
         if op == "health":
+            live_pairs = self._pilot_live_pairs()
             return {
                 "ok": True,
                 "halted": self._halted_snapshot(),
                 # Read-only deployment ceiling. No attempt is authorized by health.
-                "exec_broker_live_allowed": self._pilot_available(),
+                "exec_broker_live_allowed": bool(live_pairs),
+                "pilot_live_pairs": live_pairs,
                 "active_attempt_id": self._active_attempt_id,
                 "active_bookmaker": self._browsers.active_bookmaker,
                 "cpu_psi_avg10": _read_cpu_psi_avg10(self._cpu_psi_path),
@@ -4727,6 +4751,8 @@ class ExecBrokerHandler:
             if not dry_run:
                 if set(req) - {"op", "attempt_id", "dry_run", "pair", "started_at", "pilot_plan"}:
                     return _json_err(409, "schema_invalid", "Neplatný finančný plán.")
+                if self._pilot_path and not self._pilot_pair_ready(pair):
+                    return _json_err(409, "adapter_unverified", "Chýba overenie podania alebo storna.")
                 if not self._pilot_path and (denied := self._financial_check(req)):
                     return _json_err(409, denied, "Finančná kontrola odmietla pokus.")
             with self._state_lock:
