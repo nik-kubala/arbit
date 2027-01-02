@@ -45,8 +45,8 @@ class PilotDispatchV2(unittest.TestCase):
         self.order.append("snapshot")
         self.snapshots.append((opps, snapshot_seq, is_current))
 
-    def push(self, i, fx=None, *, ttl=600):
-        book = ("FortunaSK", "Tipos")[i]
+    def push(self, i, fx=None, *, ttl=600, book=None):
+        book = book or ("FortunaSK", "Tipos")[i]
         self.endpoint.listed.add((book, "prematch"))
         prev = self.seq.get(i, 0)
         batch = contract.Batch(
@@ -98,6 +98,49 @@ class PilotDispatchV2(unittest.TestCase):
     def test_points_handicap_reaches_parallel_dry_preparation_before_revalidation(self):
         """A missing rule or stale confirmation must not lose a current Fortuna × Tipos handicap."""
         self._handicap_rehearsal(manual=False)
+
+    def test_scanned_offer_without_ticket_deadline_needs_independent_preparation(self):
+        from ..execution.tests_pilot_limits_v2 import ENGINE_T0, PAIR, evidence, tests_broker_financial
+        from ..execution.tests_ticket_status_bridge import _fixture_statuses
+        from ..execution.pilot_exec_bridge import arb_opp_to_pilot_opportunity
+
+        self.clock.t = now = ENGINE_T0
+        for i, (book, prefix) in enumerate(zip(PAIR, ("fortuna", "nike"))):
+            picks = tuple(contract.Selection(f"{prefix}-sel-{1 if i == n else 2}", label,
+                                             (2.10, 2.15)[i] if n == i else 1.8, contract.OPEN, role)
+                          for n, (role, label) in enumerate((("over", "Over 2.5"), ("under", "Under 2.5"))))
+            market = replace(_totals(2.5, 2.10, 2.15), id=f"{prefix}-mkt-1", selections=picks,
+                             type_id="unknown", observed_at=now - 3, confirmed_at=now - 3)
+            self.push(i, contract.Fixture(f"{prefix}-fix-1", "Alfa - Beta", "soccer", now, 300.0, (market,),
+                      sport="soccer", home="Alfa", away="Beta", start=now + 400,
+                      competition="Lab Cup", refs={"sportradar": "999"},
+                      url=("https://www.ifortuna.sk/zapas/50000", "https://www.nike.sk/tipovanie/zapas/50001")[i]),
+                      book=book)
+        self.search._lane_run(self.lane, self.search._input(), None, self.search.compare.run["id"])
+        (view,), seq, current = self.snapshots[-1]
+        opp = arb_opp_to_pilot_opportunity(view, now_ts=now, live_mode=True, pilot_v2=True)
+        self.assertTrue(all(leg.ticket_storno_deadline_at is None for leg in opp.legs))
+        for fault in (None, "no_prepare"):
+            with self.subTest(fault=fault), _fixture_statuses():
+                lab = tests_broker_financial.BrokerFinancial()
+                try:
+                    lab.setUp()
+                    result, journal, _ = lab._socket_attempt(fault, arm_with_engine=True,
+                        pilot_costs=evidence(now), candidate=(view, seq, current))
+                    self.assertIsNotNone(result, [s["reason_code"] for s in lab.store.get_recent_skips()])
+                    if fault:
+                        self.assertFalse(lab.presses)
+                        self.assertNotEqual(result.status.value, "HEDGED")
+                    else:
+                        self.assertEqual(result.status.value, "HEDGED", result.reason)
+                        self.assertEqual(lab.presses, list(PAIR))
+                        self.assertEqual(lab.rereads, lab.presses)
+                        first, second = lab.contracts
+                        self.assertEqual((first.press_deadline_at, second.d1_at, second.d2_at),
+                                         (now + 5, now + 7, now + 2))
+                        journal.verify_execution_integrity(result.execution_id)
+                finally:
+                    lab.doCleanups()
 
     def test_explicit_v2_dry_run_accepts_the_same_native_handicap_without_submit(self):
         self._handicap_rehearsal(manual=True)

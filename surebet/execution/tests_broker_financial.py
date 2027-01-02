@@ -124,7 +124,8 @@ class BrokerFinancial(unittest.TestCase):
                 self.assertEqual(h._run_bookmaker_op.called, change == {})
 
     def _socket_attempt(self, fault=None, *, interrupt=None, root=None, instrument=None, admission_delay=0,
-                        arm_with_engine=False, pilot_costs=None, rehearsal=False, prices=("2.10", "2.15")):
+                        arm_with_engine=False, pilot_costs=None, rehearsal=False, prices=("2.10", "2.15"),
+                        candidate=None):
         from . import tests_pilot_warm_parallel as warm
         from .tests_pilot_engine import T0, _test_ledger
         from .adapters import submit_trace
@@ -436,7 +437,15 @@ class BrokerFinancial(unittest.TestCase):
                     or fault == "stop_at_proof" and len(self.contracts) == 2)
 
         kwargs = {"dispatch_stopped": stopped} if fault in ("dispatch_stop", "stop_at_proof") else {}
-        result = engine.execute_opportunity(opp, now_ts=entry, dispatch_claim=claim, **kwargs)
+        if candidate is not None:
+            from .pilot_exec_bridge import PilotArbDispatcher
+            row, seq, current = candidate
+            dispatcher = PilotArbDispatcher(engine, clock=lambda: self.now)
+            self.addCleanup(dispatcher.stop)
+            dispatcher.notify_opportunities([row], snapshot_seq=seq, is_current=current)
+            result = dispatcher.process_batch([row], now_ts=entry, snapshot_seq=seq, is_current=current)
+        else:
+            result = engine.execute_opportunity(opp, now_ts=entry, dispatch_claim=claim, **kwargs)
         self.pending = store.pending_submits()
         return result, journal, adapters
 

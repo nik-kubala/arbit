@@ -44,7 +44,10 @@
   detail tiketu. Klient overí oba doklady; pri neistote HALT bez opakovania. Po prijatí
   prvej nohy znovu over druhú. Broker až do stisku vyžaduje presný kurz každej nepodanej
   nohy. Pri zmene kurzu druhej nohy pred zámerom podania prejdi na storno prvej.
-  Rezerva na storno je 5 s. Automatický Guard STOP uzavrie príjem; výnimku na dokončenie
+  Ak vstup Inspectora nemá termín storna, PLAN obmedzí prvú nohu od času povolenia
+  overeným oknom kancelárie a štartom zápasu. Príprava aj potvrdenie musia nezávisle
+  doložiť vlastné termíny, vždy platí najskorší. Rezerva na storno je 5 s.
+  Automatický Guard STOP uzavrie príjem; výnimku na dokončenie
   má len už prijatý pokus v2, so všetkými skoršími lehotami. Po zániku pôvodného guardu
   smie Inspector pred prvou nohou zniesť výpadok dávok alebo `producer_bye` len pri nezmenenom
   obsahu oboch výberov, zdrojoch a identite. Odvolanie ponuky aj núdzový STOP ostávajú účinné.

@@ -3089,7 +3089,16 @@ class PilotEngine:
                                           status=PilotAttemptStatus.ABORTED, execution_state=None,
                                           allowed=False, blocks=refusals, reason=",".join(refusals))
 
+        planned_storno_at = leg1_in.ticket_storno_deadline_at
         if pilot_v2 and not is_dry_run:
+            if planned_storno_at is None:
+                # The scanner has no ticket. Bound the PLAN from the original
+                # authorization time; preparation and receipt must each supply
+                # their own terms and can only shorten this local ceiling.
+                try:
+                    planned_storno_at = min(leg1_in.event_start_at, _deadline_after(now, receipt_window_seconds(book1)))
+                except (TypeError, ValueError, ArithmeticError):
+                    return micro_veto("press_deadline_missing")
             try:
                 grant = PilotGrant.authorize(mode=run_mode, attempt_id=generate_attempt_id(now),
                     opportunity_id=opportunity.opportunity_id, plan=pilot_plan, tariff=tariff, policy=policy, now=now)
@@ -3360,7 +3369,7 @@ class PilotEngine:
         leg1_outcome_label: str | None = None
         leg2_outcome_label: str | None = None
         leg1_storno_activated: bool | None = None
-        leg1_ticket_deadline_at: float | None = leg1_in.ticket_storno_deadline_at
+        leg1_ticket_deadline_at: float | None = planned_storno_at
         guaranteed_net_cents: int | None = gate.worst_net_cents
         storno_triggered = False
         storno_confirmed = False
@@ -3798,7 +3807,7 @@ class PilotEngine:
                 is_live=False,
                 storno_verified=leg1_in.storno_verified if dry_only_pair else True,
                 storno_activated=leg1_in.storno_activated,
-                ticket_storno_deadline_at=leg1_in.ticket_storno_deadline_at,
+                ticket_storno_deadline_at=planned_storno_at,
             )
             q2 = LegQuote(
                 bookmaker=book2,
@@ -4699,7 +4708,7 @@ class PilotEngine:
                 try:
                     reserve = storno_reserve(pilot_v2=pilot_v2)
                     window_s = receipt_window_seconds(book1)
-                    bounds = dict(plan_at=leg1_in.ticket_storno_deadline_at,
+                    bounds = dict(plan_at=planned_storno_at,
                                   preparation_at=prep1.ticket_storno_deadline_at,
                                   start1_at=ev_start_l1, start2_at=ev_start_l2,
                                   publication_at=None if pilot_v2 else opportunity.extra.get("actionable_until"),
