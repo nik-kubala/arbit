@@ -75,22 +75,27 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   reports, screenshots, fixtures, diffs and delegated prompts. Raw HAR files and production state never enter Git.
 - **Deploy** only with owner authorization. Before: identify the deployed revision per service, back up config and
   learned state, require `rollback.py --check` rc=0. Restart only affected units.
-- **BetTracker:** pred každou [studenou snímkou v3](tools/ops/recovery/README.md#studená-snímka-v3)
-  zastav časovač, počkaj na dobeh zálohy a odstav Inspector, collection, LIVE a všetky služby so
-  zápisom alebo otvorenou DB. Over výlučnosť, celý nezávislý archív mimo rotácie a posledné tri skutočné
-  plánované body. Iba pri historickej dvojici bez metadát môže chýbať auditd o autorstve. V1/v2 nemeň.
-  Pred rotáciou aj po nej vyžaduj `rollback.py --check` rc=0 nad tou istou zapečatenou snímkou,
-  `verify-latest` a `status --strict --verify-all`. [Predeploy](docs/redesign-bettracker-api.md#zálohy-pred-nasadením)
-  musí vrátiť `created=true`, `verified=true` a zhodné meno i SHA-256. Limit, chyba alebo nejasný
-  pôvod znamenajú STOP. Nikdy nenuluj počítadlá ani nezahadzuj SQLite sidecary.
+- **BetTracker:** pri [bežnom nasadení](docs/redesign-bettracker-api.md#zálohy-pred-nasadením) zastav časovač,
+  počkaj na dobeh zálohy a odstav všetkých čitateľov aj zapisovačov vrátane Inspectora, zberu a LIVE.
+  Over výlučnosť, studenú kópiu aktuálneho stavu, integritu SQLite a návrat na pôvodné vydanie.
+  Pred rotáciou aj po nej vyžaduj nad tou istou kópiou `rollback.py --check` rc=0 a nad cieľom aj
+  archívom `verify-latest` a `status --strict --verify-all`. Predeploy musí vrátiť `created=true`,
+  `verified=true` a zhodné meno i SHA-256. Pri chybe alebo limite zastav postup. Zachovaj počítadlá aj sidecary.
+  [Historická snímka v3](tools/ops/recovery/README.md#studená-snímka-v3) patrí do samostatného auditu.
+  Pri bežnom nasadení sa nevyžaduje rekonštrukcia celej histórie, pevné historické počty ani zhoda
+  identity starých zdrojových súborov. Preskočené zálohy zachovaj a nahlás. V1/v2 nemeň.
 - **Staršie tikety:** pri [znovuotvorení vyrovnaného importu](docs/redesign-bettracker-api.md#kontá-a-účtovanie)
   over pôvod dokladov po `correct`, obe poradia verdiktov, odmietnutie pri neúplnom krytí,
   `invalid_ticket_split` a pôvodný `as_of_seq` cez `python -m surebet.inspector.tests_bettracker_legacy_reopen`.
 - **After deploy:** verify running code by SHA-256 through `/proc/<pid>/root`, then real data flow. An active
   systemd unit is not proof of collection.
-- **Collection guard:** `surebet/server/collection_guard.py` defines the thresholds; verify the running values, do
-  not quote docs. No change to thresholds, watchdog or recovery without owner authorization. After a STOP,
-  preserve evidence and diagnose; never bypass it or auto-approve recovery.
+- **Collection guard:** over účinné prahy podľa bežiacej verzie `surebet/server/collection_guard.py`.
+  Po ochrannom STOP ulož dôkazy, diagnostikuj príčinu a over, že pominula. Po úspešnom
+  `surebetctl collection check` môže agent bez ďalšieho súhlasu vlastníka obnoviť zber cez
+  `surebetctl collection on` a spustiť iba predtým povolené zdroje. Over guard a nové potvrdenia trhov.
+  Rešpektuj ručné odstavenie, pauzy, ACCESS-STOP, zákazy zdrojov a HALT. Obnova zberu nepovoľuje LIVE
+  ani štart exec brokera. Pri opakovanom STOP znovu diagnostikuj, nikdy nespúšťaj slepú slučku.
+  Zmena prahov, watchdogu alebo mechanizmu obnovy vyžaduje súhlas vlastníka.
 
 ## 4. Git, PR and testing discipline
 
