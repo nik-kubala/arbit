@@ -145,10 +145,22 @@ def _native_bet(market_id, market, selection_id, selection):
     return market_id, _norm_ci(market)
 
 
-def _title_matches(row, title, market_id, market, event_name):
+def _bet_rows(bet_id):
+    # CSS escape for a literal LF. Keep the end boundary for both portal formats.
+    return (f'{_PREMATCH}:is([title$="Bet ID: {bet_id}"],'
+            rf'[title$="Bet ID: {bet_id}\a tvrdý povrch"])')
+
+
+def _title_matches(row, title, market_id, market, event_name, requested_url=None):
     parts = title.split("|")
-    if title.casefold().count("bet id:") != 1 or parts[-1].strip() != f"Bet ID: {market_id}":
+    if title.casefold().count("bet id:") != 1:
         return False
+    tail = parts[-1].strip()
+    if tail != f"Bet ID: {market_id}":
+        fixture = _parse_nike_match_url(requested_url)
+        if (tail != f"Bet ID: {market_id}\ntvrdý povrch" or len(parts) != 6 or not fixture
+                or parts[1].strip() != f"ID: {fixture[1]}" or not parts[2].strip().startswith("Tenis ")):
+            return False
     if len(parts) == 1:
         # Legacy titles carry only the ID. Require the complete visible heading too.
         heading, sep, _ = row.inner_text().partition("|")
@@ -566,7 +578,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
 
     def _audit_market_selectors(self, market, market_id, selection_id):
         if market_id and re.fullmatch(r"[0-9]+(?:/double)?", market_id):
-            return (f'{_PREMATCH}[title$="Bet ID: {market_id.removesuffix("/double")}"]',)
+            return (_bet_rows(market_id.removesuffix("/double")) + f":not(:has({_NESTED_MARKET}))",)
         return ()
 
     def _open_match_section(self, row_selector):
@@ -622,7 +634,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         row_selector = _PREMATCH
         if isinstance(self._driver, (PlaywrightPageDriver, ActiveCdpPageDriver)):
             # Filter in Chromium, not one CDP round trip per attribute of every market.
-            row_selector += f'[title$="Bet ID: {bet_id}"]'
+            row_selector = _bet_rows(bet_id)
         rows = self._driver.query_all(row_selector)
         if bet_id != market_id and not any(row.is_visible() for row in rows):
             rows = self._open_match_section(row_selector)
@@ -638,7 +650,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         seen_nodes: set[Any] = set()
         for row in rows:
             title = row.get_attribute("title") or ""
-            if not _title_matches(row, title, bet_id, target_mkt, event_name):
+            if not _title_matches(row, title, bet_id, target_mkt, event_name, self._requested_match_url):
                 continue
             if not row.is_visible():
                 continue
@@ -683,7 +695,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             if (el is not box or not row.is_visible() or not box.is_visible()
                     or row.get_attribute("data-game-state") != "PREMATCH"
                     or row.get_attribute("title") != title
-                    or not _title_matches(row, title, native[0], native[1], event_name)
+                    or not _title_matches(row, title, native[0], native[1], event_name, self._requested_match_url)
                     or row.query_all(_NESTED_MARKET)):
                 return False
             # Playwright's locator is row-scoped. CDP keeps the node even if it moves.

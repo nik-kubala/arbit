@@ -245,16 +245,47 @@ _STICKY_STAKE_COVER = """(field, [x, y, wrapper, modal]) => {
 }"""
 
 
+_SINGLE_PAYIN_JS = """function(wrapper) {
+    const field = 'input[data-test="betslip-payin-input"]';
+    return this.isConnected && this.matches(field) && document.querySelectorAll(field).length === 1 &&
+           document.querySelectorAll(wrapper).length === 1 && !!this.closest(wrapper);
+}"""
+
+
 class _InitialHit(ActiveCdpElement):
     """Batch preflight only. The driver creates and checks its normal proof on this exact node."""
 
-    def __init__(self, target):
+    def __init__(self, target, wrapper):
         super().__init__(target._driver, target._node_id)
         self.target = target
+        self.wrapper = wrapper
+
+    def _settled_payin_point(self, cx, cy):
+        previous = (cx, cy)
+        for _ in range(6):
+            self._driver.wait_ms(40)
+            point = self._center_xy()
+            if point == previous:
+                return point
+            previous = point
+        self._raise_intercepted("Unstable pay-in", {"reason": "target-changed"}, cx, cy)
 
     def _validate_hit(self):
         cx, cy = self._center_xy()
         result = self._call_on_remote(_INITIAL_HIT_JS, [{"value": [cx, cy]}])
+        # The slip can slide under its sticky footer between box, hit and footer checks.
+        # Remeasure only a moving, unique pay-in *before* a proof or an input exists.
+        reason = result.get("reason")
+        covered = (reason == "occluded" and result.get("portal") == {"present": False}
+                   and result.get("close") == {"present": False}
+                   and (result.get("occluder") or {}).get("tag") == "button")
+        if (reason == "target-changed" or covered) and self._call_on_remote(
+                _SINGLE_PAYIN_JS, [{"value": self.wrapper}]) is True:
+            point = self._settled_payin_point(cx, cy)
+            if point != (cx, cy) and self._call_on_remote(
+                    _SINGLE_PAYIN_JS, [{"value": self.wrapper}]) is True:
+                cx, cy = point
+                result = self._call_on_remote(_INITIAL_HIT_JS, [{"value": [cx, cy]}])
         if result.get("ok") is not True:
             self._raise_intercepted("Hit-target validation failed", result, cx, cy)
         return cx, cy
@@ -1051,7 +1082,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                 and "assert_hit_target" not in vars(el)):
             self._last_prepare_click_scrolled = False
             try:
-                initial = _InitialHit(el)
+                initial = _InitialHit(el, ",".join(self._selectors.betslip_wrapper))
             except BrowserDriverError as exc:
                 self._last_hit_error = exc
                 return None, "hit_target_unverifiable"
