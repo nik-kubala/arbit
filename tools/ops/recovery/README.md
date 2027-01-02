@@ -10,8 +10,8 @@ nespúšťa služby a nevykonáva návrat do prevádzky.
 
 ## Studená snímka v3
 
-Pre [rotáciu BetTrackera](../../../docs/redesign-bettracker-api.md#zálohy-pred-nasadením)
-vyber v3 **pred zberom**. V1/v2 kontroluj iba s ich pôvodnými pinmi a skriptom.
+V3 slúži na samostatný audit celej histórie. Pri [bežnom nasadení a rotácii](../../../docs/redesign-bettracker-api.md#zálohy-pred-nasadením)
+over aktuálnu studenú kópiu a návrat na nasadené vydanie. Na historický audit vyber v3 **pred zberom**. V1/v2 kontroluj iba s ich pôvodnými pinmi a skriptom.
 Nikdy nekonvertuj neúspešnú snímku ani spätne nedopĺňaj dôkazy.
 
 1. Zastav časovač, počkaj na dobeh služby záloh. Odstav Inspector, collection,
