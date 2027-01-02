@@ -13,7 +13,7 @@
 | Boundary | Production `surebet-server` | Phase B Read-Only Pilot |
 |---|---|---|
 | System user / group | `surebet-server:surebet-server` | `surebet-exec:surebet-exec` (`nologin`, zero supplementary groups) |
-| Cgroup slice | `surebet-server*` (`CPUWeight=20`) | `surebet-phase-b.slice` (`MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=512`; **NO `CPUQuota=`**, services use `Nice=10`) |
+| Cgroup slice | `surebet-server*` (`CPUWeight=20`) | `surebet-phase-b.slice` (`MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=1024`; **NO `CPUQuota=`**, services use `Nice=10`) |
 | Xvfb display | `:91`, `:92`, `:93` | `:99` (`StopWhenUnneeded=yes`, `MemoryMax=512M`, `Nice=10`, 0 RAM when idle) |
 | VNC port & bind | `5901`–`5903` | `127.0.0.1:5999` ONLY (`-localhost -listen 127.0.0.1 -rfbauth ... -forever -shared -timeout 300`, `IPAddressDeny=any`, `IPAddressAllow=localhost`, `RuntimeMaxSec=1800`, `Nice=10`) |
 | Chromium CDP port | `9223` | `127.0.0.1:9299` (forbids `9222`/`9223`; closed during manual VNC login) |
@@ -40,7 +40,7 @@ Recorded live host baseline before pilot rollout:
 
 | File | Purpose |
 |---|---|
-| `systemd/surebet-phase-b.slice` | Shared isolated cgroup ceiling (`MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=512`; **NO `CPUQuota=`** — cgroup v2 CFS throttling inflated CPU PSI to 40.06% and triggered Guard STOP). |
+| `systemd/surebet-phase-b.slice` | Shared isolated cgroup ceiling (`MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=1024`; **NO `CPUQuota=`** — cgroup v2 CFS throttling inflated CPU PSI to 40.06% and triggered Guard STOP). |
 | `systemd/surebet-phase-b-ro-xvfb.service` | On-demand `Xvfb :99` bound to `surebet-server-collection-guard.service` with `StopWhenUnneeded=yes`, `Nice=10` (`MemoryMax=512M`, `MemorySwapMax=0`, `Restart=no`, no `[Install]`, no `CPUQuota=`). |
 | `systemd/surebet-phase-b-ro-vnc.service` | On-demand password-protected `/usr/bin/x11vnc` bound strictly to `127.0.0.1:5999` (`-localhost -listen 127.0.0.1 -rfbauth ... -forever -shared -timeout 300`, fixes macOS Screen Sharing disconnect bug), `IPAddressDeny=any` + `IPAddressAllow=localhost`, `RuntimeMaxSec=1800`, `Nice=10`, no `[Install]`, no `CPUQuota=`. |
 | `systemd/surebet-phase-b-ro-probe@.service` | Templated oneshot read-only probe per bookmaker (`%i`), runs `--headed` on Xvfb `:99` against canonical `/var/lib/surebet-phase-b/profiles/<CanonicalBookmaker>`, `MemoryMax=2G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `Nice=10` (no `CPUQuota=`), `KillSignal=SIGTERM`, immutable `PHASE_B_LIVE_EXECUTION=0`, `PHASE_B_READONLY_ONLY=1`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1` placed **after** `EnvironmentFile=`. |

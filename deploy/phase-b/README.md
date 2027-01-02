@@ -11,7 +11,7 @@
 | Súbor | Účel |
 |---|---|
 | `provision-phase-b.sh` | Idempotentná príprava izolovaného účtu `surebet-exec`, adresárov (`0750`/`0700`), skriptov a `systemd` šablón. Predvolený režim je `--dry-run`; zmeny na serveri vyžadujú explicitné `--apply` ako `root`. |
-| `systemd/surebet-phase-b.slice` | Vyhradený cgroup slice pre celý Phase B stack: `MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=512` (zámerne **bez** `CPUQuota=`). |
+| `systemd/surebet-phase-b.slice` | Vyhradený cgroup slice pre celý Phase B stack: `MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=1024` (zámerne **bez** `CPUQuota=`). |
 | `systemd/surebet-phase-b-exec.service` | Staršia jednorazová kontrola (`Type=oneshot`, `--preflight-only`). Nespúšťa adaptér ani brokera. |
 | `pilot-broker/phaseb-exec-broker` | Samostatný RPC broker pilota aktivovaný cez `surebet-phase-b-exec-broker.socket`. Správa cez `phaseb-exec-units`. |
 | `systemd/surebet-phase-b-xvfb.service` | On-demand `Xvfb` displej `:99` so `StopWhenUnneeded=yes`, `BindsTo=surebet-server-collection-guard.service`, `Nice=10` (0 RAM v nečinnosti). |
