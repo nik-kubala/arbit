@@ -479,6 +479,35 @@ def _pilot_denied(exc, default):
     return PreflightDenied(code if code in _PILOT_CODES else default)
 
 
+def _cost_rows():
+    table = json.loads(_read_root(PILOT_COSTS_FILE, 1 << 18).decode("utf-8"), object_pairs_hook=_unique)
+    if (type(table) is not dict or table.keys() != {"schema", "entries"}
+            or table["schema"] != "pilot_cost_table/v2" or type(table["entries"]) is not list):
+        raise ValueError
+    return table["entries"]
+
+
+def pilot_costs_available(now):
+    """Require at least one current, unambiguous entry. Recheck the exact plan separately."""
+    try:
+        from surebet.execution.live_policy import valid_pair
+        from surebet.execution.pilot_micro import PilotTariff
+        current = False
+        seen = set()
+        for row in _cost_rows():
+            tariff = PilotTariff.from_wire(row).wire
+            pair = tuple(tariff["pair"])
+            key = pair, tariff["market_id"]
+            if key in seen:
+                return False
+            seen.add(key)
+            if valid_pair(pair, "LIVE") and tariff["observed_at"] <= now < tariff["expires_at"]:
+                current = True
+        return current
+    except Exception:
+        return False
+
+
 def pilot_costs(pair, market_id, now):
     """Reviewed evidence of every remaining cost for one ordered pair and market.
 
@@ -487,11 +516,7 @@ def pilot_costs(pair, market_id, now):
     """
     try:
         from surebet.execution.pilot_micro import PilotTariff
-        table = json.loads(_read_root(PILOT_COSTS_FILE, 1 << 18).decode("utf-8"), object_pairs_hook=_unique)
-        if (type(table) is not dict or table.keys() != {"schema", "entries"}
-                or table["schema"] != "pilot_cost_table/v2" or type(table["entries"]) is not list):
-            raise ValueError
-        entry, = (row for row in table["entries"]
+        entry, = (row for row in _cost_rows()
                   if type(row) is dict and row.get("pair") == list(pair) and row.get("market_id") == market_id)
         tariff = PilotTariff.from_wire(entry)
         if not tariff.wire["observed_at"] <= now < tariff.wire["expires_at"]:

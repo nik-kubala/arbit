@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parent / "pilot-broker"
 GUARD = "surebet-server-collection-guard.service"
 SOCKET = "surebet-phase-b-exec-broker.socket"
 SERVICE = "surebet-phase-b-exec-broker.service"
+AUTH_SOCKET = "surebet-phase-b-pilot-authorization.socket"
+AUTH_SERVICE = "surebet-phase-b-pilot-authorization.service"
 HOOK = Path(GUARD + ".d/60-phase-b-exec.conf")
 UNIX_HEADER = b"Num       RefCount Protocol Flags    Type St Inode Path\n"
 
@@ -337,12 +339,13 @@ class ExecUnits(unittest.TestCase):
         self.ops.GUARD_HELPER = base / "phase_b_guard.py"
         shutil.copyfile(ROOT.parents[2] / "surebet/server/phase_b_guard.py", self.ops.GUARD_HELPER)
         self.ops.SOCKET_PATH = base / "exec-broker.sock"
+        self.ops.AUTH_PATH = base / "authorization.sock"
         self.ops.UNIX_TABLE = base / "unix"
         self.ops.UNIX_TABLE.write_bytes(UNIX_HEADER + b"0000: 00000002 00000000 00000000 0001 01 44\n")
         self.ops.CGROUP_ROOT = base / "cgroup"
         self.ops.CGROUP_ROOT.mkdir()
         (self.ops.CGROUP_ROOT / "cgroup.controllers").write_text("cpu memory pids\n")
-        self.properties = {SOCKET: {}, SERVICE: {}}
+        self.properties = {SOCKET: {}, SERVICE: {}, AUTH_SOCKET: {}, AUTH_SERVICE: {}}
         self.commands = []
         self.states = {GUARD: "inactive"}
         self.load_states = {}
@@ -355,7 +358,7 @@ class ExecUnits(unittest.TestCase):
                     unit = args[-1]
                     values = {"ActiveState": self.states.get(unit, "inactive"), "ControlPID": "0",
                               "Job": "", "ControlGroup": "", "StateChangeTimestampMonotonic": "123"}
-                    if unit == SERVICE:
+                    if unit in (SERVICE, AUTH_SERVICE):
                         values["MainPID"] = "0"
                     values.update(self.properties[unit])
                     return "\n".join(f"{key}={value}" for key, value in values.items()
@@ -393,6 +396,36 @@ class ExecUnits(unittest.TestCase):
 
     def apply(self, action):
         self.ops.main([action, "--apply"])
+
+    def test_authority_pair_installed_checked_stopped_and_masked_with_exec(self):
+        self.arm_fixture()
+        for unit in (AUTH_SOCKET, AUTH_SERVICE):
+            target = self.units / unit
+            self.assertTrue(target.is_file(), unit)
+            data = target.read_bytes()
+            target.write_bytes(b"old")
+            with self.assertRaises(SystemExit):
+                self.apply("start")
+            target.write_bytes(data)
+        self.assertNotIn(("start", SOCKET), self.commands)
+        self.apply("start")
+        self.states.update({AUTH_SOCKET: "active", AUTH_SERVICE: "active"})
+        self.apply("stop")
+        self.states[GUARD] = "inactive"
+        self.approval.unlink()
+        self.apply("rollback")
+        for unit in (AUTH_SOCKET, AUTH_SERVICE):
+            self.assertEqual(self.states[unit], "inactive")
+            self.assertEqual(os.readlink(self.units / unit), "/dev/null")
+
+    def test_authority_must_be_quiescent_before_replacement(self):
+        with patch.dict(self.properties[AUTH_SERVICE], MainPID="17"):
+            self.assert_stop_blocked("install")
+        self.ops.AUTH_PATH.touch()
+        self.assert_stop_blocked("rollback")
+        self.ops.AUTH_PATH.unlink()
+        self.ops.UNIX_TABLE.write_bytes(UNIX_HEADER + b"0000: 02 00 00 01 01 44 " + os.fsencode(self.ops.AUTH_PATH) + b"\n")
+        self.assert_stop_blocked()
 
     def test_install_never_arms_and_rollback_quarantines_even_with_old_client(self):
         self.ops.main(["install"])

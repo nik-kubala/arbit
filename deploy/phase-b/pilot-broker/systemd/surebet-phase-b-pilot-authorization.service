@@ -1,0 +1,36 @@
+[Unit]
+Description=Read one active pilot reservation or submit claim
+Requires=surebet-phase-b-pilot-authorization.socket
+After=surebet-phase-b-pilot-authorization.socket
+RefuseManualStart=yes
+
+[Service]
+Slice=surebet-phase-b.slice
+User=surebet-server
+Group=surebet-server
+WorkingDirectory=/opt/surebet-phase-b/current
+ExecStart=/usr/bin/python3 -EsB -m surebet.execution.pilot_authority
+Environment=PHASE_B_LIVE_EXECUTION=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadOnlyPaths=/var/lib/surebet-server/inspector/pilot
+InaccessiblePaths=/etc/surebet-server /etc/surebet-phase-b /var/lib/surebet-phase-b /run/surebet-server
+TasksMax=8
+MemoryMax=192M
+MemorySwapMax=0
+Restart=no

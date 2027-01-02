@@ -2,6 +2,8 @@
 Description=Surebet Phase B Isolated Execution Broker (surebet-exec only, double-locked PHASE_B_LIVE_EXECUTION=0 default, Guard-bound)
 RefuseManualStart=yes
 BindsTo=surebet-phase-b-exec-broker.socket
+Wants=surebet-phase-b-pilot-authorization.socket
+After=surebet-phase-b-pilot-authorization.socket
 After=surebet-phase-b-exec-broker.socket surebet-server-collection-guard.service
 Requisite=surebet-server-collection-guard.service
 StopPropagatedFrom=surebet-server-collection-guard.service
@@ -24,6 +26,7 @@ Environment=HOME=/var/lib/surebet-phase-b/tmp
 Environment=XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config
 Environment=XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache
 Environment=PHASE_B_LIVE_EXECUTION=0
+Environment=PHASE_B_PILOT_DB=unix:/run/surebet-phase-b-pilot-authorization.sock
 Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0
 Environment=PREFILL_PROXY_FAIL_CLOSED=1
 Environment=PREFILL_PROXY_RELAY_HOST=127.0.0.1

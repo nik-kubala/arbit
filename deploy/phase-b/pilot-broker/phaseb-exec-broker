@@ -332,9 +332,12 @@ def _local_authority():
 
 
 def _pilot_store_path(env: Mapping[str, str] | None = None) -> str | None:
-    """Locally configured path of the pilot store. Unset means pilot_policy/v2 is unavailable."""
+    """Production uses only the systemd socket. Local paths are for isolated offline handlers."""
+    from surebet.execution.pilot_authority import ENDPOINT
     path = (os.environ if env is None else env).get(financial_preflight.PILOT_DB_ENV, "")
-    return path if os.path.isabs(path) else None
+    if path == ENDPOINT:
+        return path
+    return path if env is not None and os.path.isabs(path) else None
 
 
 def _should_block_nonfunctional_assets(env: Mapping[str, str] | None = None) -> bool:
@@ -2165,9 +2168,10 @@ class _WarmBrowserPoolManager:
                 return num, f":{num}"
         return None, None
 
-    def _launch_slot_locked(self, slot: _ManagedBrowserSlot, *, pilot_guard: Any = None) -> tuple[Any, Any]:
+    def _launch_slot_locked(self, slot: _ManagedBrowserSlot, *, pilot_guard: Any = None,
+                            draining=None) -> tuple[Any, Any]:
         bookmaker = slot.bookmaker
-        if self._stopping():
+        if self._stopping() and not (draining and draining()):
             raise RuntimeError("guard_stopped")
         if account_access_stopped(bookmaker):
             raise RuntimeError("access_stop")
@@ -2368,7 +2372,7 @@ class _WarmBrowserPoolManager:
 
             if account_access_stopped(bookmaker):
                 raise RuntimeError("access_stop")
-            if self._stopping():
+            if self._stopping() and not (draining and draining()):
                 raise RuntimeError("guard_stopped")
             slot.proc = subprocess.Popen(
                 cmd,
@@ -2430,6 +2434,7 @@ class _WarmBrowserPoolManager:
         bookmaker: str,
         *,
         pilot_guard: Any = None,
+        draining=None,
     ) -> tuple[Any, Any, str, float]:
         """Acquire ``(adapter, driver, browser_mode, browser_ready_ms)`` for ``bookmaker``.
 
@@ -2490,11 +2495,11 @@ class _WarmBrowserPoolManager:
             if self.has_unconfirmed_close:
                 raise RuntimeError(CLOSE_UNCONFIRMED)
             ok_guard, g_code, g_msg = self.check_host_guard(for_warm=False)
-            if not ok_guard:
+            if not ok_guard and not (draining and draining()):
                 raise RuntimeError(f"{g_code}:{g_msg}")
 
             slot.state = "warming"
-            adapter, driver = self._launch_slot_locked(slot, pilot_guard=pilot_guard)
+            adapter, driver = self._launch_slot_locked(slot, pilot_guard=pilot_guard, draining=draining)
             if account_access_stopped(bookmaker):
                 self._close_slot_locked(slot, reason="access_stop")
                 raise RuntimeError("access_stop")
@@ -3642,6 +3647,16 @@ class ExecBrokerHandler:
     def _attempt_stop(self):
         return self._stopping() and not self._pilot_draining()
 
+    def _pilot_available(self):
+        if (not self._pilot_path or self._halted_snapshot() or self._close_blocked()
+                or not financial_preflight.pilot_admission_clear(os.environ if self._env is None else self._env)
+                or not financial_preflight.pilot_costs_available(time.time())):
+            return False
+        if self._pilot_path.startswith("unix:"):
+            from surebet.execution.pilot_authority import available
+            return available(self._pilot_path)
+        return self._env is not None
+
     def _financial_clear(self):
         if self._attempt_stop() or not _is_broker_live_allowed(self._env):
             return False
@@ -4073,6 +4088,14 @@ class ExecBrokerHandler:
     ) -> tuple[Any, Any, str, float]:
         if account_access_stopped(bookmaker):
             raise RuntimeError("access_stop")
+        if isinstance(self._browsers, _WarmBrowserPoolManager):
+            # Only the operation already admitted by handle() may cold-start
+            # its own browser during automatic drain. Never extend WARM work.
+            def draining():
+                with self._state_lock:
+                    return (bookmaker in self._bookmaker_op_in_flight and bookmaker in self._pair
+                            and self._pilot_draining())
+            return self._browsers.acquire_slot_adapter(bookmaker, pilot_guard=pilot_guard, draining=draining)
         if hasattr(self._browsers, "acquire_slot_adapter"):
             return self._browsers.acquire_slot_adapter(bookmaker, pilot_guard=pilot_guard)
         t0 = time.monotonic()
@@ -4540,9 +4563,7 @@ class ExecBrokerHandler:
                 "ok": True,
                 "halted": self._halted_snapshot(),
                 # Read-only deployment ceiling. No attempt is authorized by health.
-                "exec_broker_live_allowed": bool(self._pilot_path and not self._halted_snapshot()
-                    and not self._close_blocked() and financial_preflight.pilot_admission_clear(
-                        os.environ if self._env is None else self._env)),
+                "exec_broker_live_allowed": self._pilot_available(),
                 "active_attempt_id": self._active_attempt_id,
                 "active_bookmaker": self._browsers.active_bookmaker,
                 "cpu_psi_avg10": _read_cpu_psi_avg10(self._cpu_psi_path),

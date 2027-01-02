@@ -379,8 +379,19 @@ class PilotGrant:
     @classmethod
     def load(cls, pilot_path, attempt_id, now):
         """Broker side: the active reservation, read and verified without the engine."""
+        if isinstance(pilot_path, str) and pilot_path.startswith("unix:"):
+            from .pilot_authority import read_grant
+            return read_grant(pilot_path, attempt_id, now)
+        return cls.read_snapshot(pilot_path, attempt_id, now)
+
+    @classmethod
+    def read_snapshot(cls, pilot_path, attempt_id, now, *, phase=None):
+        """Check reservation, HALT and the requested claim in the same WAL snapshot."""
         with closing(_read_only(pilot_path)) as db:
             row = _active_reservation(db, attempt_id, now)
+            if phase is not None:
+                claims = db.execute("""SELECT phase,intent_id,bookmaker,cents,outcome,observed_cents,opportunity_hash
+                    FROM pilot_submit_intents WHERE attempt_id=? ORDER BY phase""", (attempt_id,)).fetchall()
         if row is None:
             raise PilotConflictError("approval_invalid")
         grant = cls(row[0]).verify()
@@ -389,6 +400,8 @@ class PilotGrant:
                 or grant.opportunity_hash != row[7] or grant.expires_at != row[8]
                 or not grant.issued_at <= now < grant.expires_at):
             raise PilotConflictError("approval_mismatch")
+        if phase is not None and not grant._matches_claims(phase, claims):
+            raise PilotConflictError("claim_invalid")
         return grant
 
     def claim_current(self, pilot_path, phase, intent, now):
@@ -396,20 +409,28 @@ class PilotGrant:
         aid = self.attempt_id
         if phase not in ("LEG1", "LEG2") or intent != f"pilot-{aid}:{phase}":
             return False
-        with closing(_read_only(pilot_path)) as db:
-            row = _active_reservation(db, aid, now)
-            claims = db.execute("""SELECT phase,intent_id,bookmaker,cents,outcome,observed_cents,opportunity_hash
-                FROM pilot_submit_intents WHERE attempt_id=? ORDER BY phase""", (aid,)).fetchall()
+        try:
+            if isinstance(pilot_path, str) and pilot_path.startswith("unix:"):
+                from .pilot_authority import read_grant
+                return read_grant(pilot_path, aid, now, phase) == self
+            return self.read_snapshot(pilot_path, aid, now, phase=phase) == self
+        except PilotConflictError:
+            return False
+
+    def _matches_claims(self, phase, claims):
+        aid = self.attempt_id
+        intent = f"pilot-{aid}:{phase}"
         first, second = zip(self.pair, self.stakes_cents, strict=True)
         key = self.opportunity_hash
         expected = [(phase, intent, *(first if phase == "LEG1" else second), None, None, key)]
         if phase == "LEG2":
             expected.insert(0, ("LEG1", f"pilot-{aid}:LEG1", *first, "ACCEPTED", first[1], key))
-        return row is not None and (row[0], row[1]) == (self.raw, self.binding) and claims == expected
+        return phase in ("LEG1", "LEG2") and claims == expected
 
 
 def _read_only(pilot_path):
     db = sqlite3.connect(Path(pilot_path).resolve(strict=True).as_uri() + "?mode=ro", uri=True, timeout=0)
+    db.execute("PRAGMA query_only=ON")
     db.execute("BEGIN")
     return db
 
@@ -423,6 +444,9 @@ def _active_reservation(db, attempt_id, now):
         WHERE p.reservation_id=? AND a.execution_id=? AND a.status='IN_PROGRESS' AND a.mode='LIVE'
         AND p.reserved_at<=? AND p.expires_at>? AND c.pilot_policy=?
         AND c.live_enabled=1 AND c.dry_run=0 AND c.halted=0 AND c.allow_unverified_pilot=0
+        AND a.finished_at IS NULL AND a.halt_triggered=0 AND a.unverified_pilot_override=0
+        AND NOT EXISTS (SELECT 1 FROM pilot_attempts other
+                        WHERE other.attempt_id<>a.attempt_id AND other.status='IN_PROGRESS')
         AND NOT EXISTS (SELECT 1 FROM pilot_finance_v1_crashes LEFT JOIN pilot_finance_v1_resolutions
                         USING(generation) WHERE resolved_at IS NULL)
         AND NOT EXISTS (SELECT 1 FROM pilot_finance_v1_incidents)

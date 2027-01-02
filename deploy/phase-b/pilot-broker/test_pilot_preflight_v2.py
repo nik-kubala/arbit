@@ -203,6 +203,18 @@ class PilotV2(unittest.TestCase):
         h._env["PHASE_B_KILL_SWITCH"] = "1"
         self.assertIsNotNone(h._financial_check())
 
+    def test_health_cannot_advertise_live_with_missing_reader_or_costs(self):
+        h = self.handler()
+        h._pilot_path = "unix:" + str(self.root / "missing.sock")
+        self.assertFalse(h.handle({"op": "health"})["exec_broker_live_allowed"])
+        h = self.handler()
+        for rows in ((), (self.row, self.row), (evidence(expires_at=self.now),)):
+            self.write_costs(*rows)
+            with self.subTest(count=len(rows)):
+                self.assertFalse(h.handle({"op": "health"})["exec_broker_live_allowed"])
+        fp.PILOT_COSTS_FILE.unlink()
+        self.assertFalse(h.handle({"op": "health"})["exec_broker_live_allowed"])
+
     def test_exact_pilot_admission_boundary_without_host_defaults(self):
         self.psi = Decimal("34.999")
         self.started()

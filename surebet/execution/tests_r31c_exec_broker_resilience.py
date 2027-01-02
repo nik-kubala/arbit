@@ -318,6 +318,34 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
             time.sleep(0.01)
         return bool(predicate())
 
+    def test_stopped_guard_allows_cold_launch_only_for_committed_v2_operation(self):
+        from .tests_pilot_limits_v2 import PAIR, plan_v2
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, mem, _, launched, _ = self._make_handler_env(Path(td))
+            try:
+                reply = handler.handle(dict(op="start_attempt", attempt_id="dry_cold", dry_run=True,
+                                            pair=list(PAIR), pilot_plan=plan_v2()))
+                self.assertTrue(reply["ok"], reply.get("error"))
+                handler._stopping = lambda: True
+                handler._emergency = lambda: False
+                handler.drain_active()
+                self._set_mem(mem, 7.0)
+                with self.assertRaises(RuntimeError):
+                    handler._acquire_bookmaker(PAIR[0])
+                handler._bookmaker_op_in_flight.update(PAIR)
+                with self.assertRaises(RuntimeError):
+                    handler._acquire_bookmaker("Tipos")
+                with self.assertRaises(RuntimeError):
+                    pool._launch_slot_locked(pool._slots[PAIR[0]])
+                with patch.object(handler, "_emergency", return_value=True), self.assertRaises(RuntimeError):
+                    handler._acquire_bookmaker(PAIR[0])
+                for bk in PAIR:
+                    self.assertEqual(handler._acquire_bookmaker(bk)[2], "cold_fallback")
+                self.assertEqual(launched, list(PAIR))
+            finally:
+                handler._bookmaker_op_in_flight.clear()
+                handler.cleanup_all()
+
     def test_deferred_warm_unlock_after_confirmed_ram_shed(self) -> None:
         closing, release = threading.Event(), threading.Event()
 
