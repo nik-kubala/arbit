@@ -97,7 +97,7 @@ function renderWalletV2(state) {
   render(el, icon('wallet'), h('span', 'BetTracker'), 'Odomknuté');
 }
 
-const btV2Ctrl = bettrackerV2 ? createBetTrackerV2Controller({ onWalletChange: renderWalletV2 }) : null;
+const btV2Ctrl = bettrackerV2 ? createBetTrackerV2Controller({ onWalletChange: renderWalletV2, diagnostics: true }) : null;
 
 function item(row) {
   const sport = sportInfo(row.event.sport);
