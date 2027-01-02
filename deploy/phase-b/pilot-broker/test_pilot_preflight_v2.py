@@ -226,6 +226,49 @@ class PilotV2(unittest.TestCase):
                          (False, False, False))
         self.assertIsNone(h._active_attempt_id)
 
+    def test_extended_live_slots_require_real_capabilities_and_preserve_prepared_owner(self):
+        from surebet.execution import adapters, state_machine
+        from surebet.execution.adapters.base import BaseBrowserExecutionAdapter
+
+        class Verified(BaseBrowserExecutionAdapter):
+            receipt_binding_verified = history_reread_verified = True
+
+            def __init__(self, driver, **kw):
+                self._driver = driver
+
+            def _read_accepted_ticket_history_receipts(self, request):
+                raise AssertionError("no provider access")
+
+        pair = ["Tipos", "Synottip"]
+        classes = {b: type(b, (Verified,), dict(BOOKMAKER=b)) for b in (*pair, "Stake")}
+        with patch.object(sys.modules[__name__], "PAIR", pair), \
+                patch.dict(adapters.ACTIVE_ADAPTER_CLASSES, classes, clear=True), \
+                patch.object(state_machine, "_FINAL_CREDIT_STATUSES", frozenset(
+                    (b, "ledger_credit", "credited") for b in classes)):
+            self.plan, self.grant_row = plan(), evidence()
+            self.write_costs(self.grant_row)
+            h = self.handler(real_adapters=True)
+            self.assertFalse(h._pilot_pair_ready(pair[::-1]))
+            self.assertFalse(h._pilot_pair_ready(["Tipos", "Stake"]))
+            self.assertEqual(h.handle({"op": "health"})["pilot_live_pairs"], [pair])
+            with patch.object(classes["Synottip"], "history_reread_verified", False):
+                self.assertFalse(h.handle(dict(self.request, pair=pair, pilot_plan=self.plan))["ok"])
+            self.assertTrue(h.handle(dict(self.request, pair=pair, pilot_plan=self.plan))["ok"])
+            pool = broker._WarmBrowserPoolManager(profiles_dir=self.root, proxy_config="", warm_stagger_sec=0,
+                slot_launcher=lambda book, **kw: dict(adapter=SimpleNamespace(), driver=SimpleNamespace(),
+                                                       alive_fn=lambda: True, close_fn=lambda: None))
+            self.addCleanup(pool.close_browser)
+            pool.check_host_guard = lambda **kw: (True, "", "")
+            h._browsers = pool
+            for book in pair:
+                first, driver, _, _ = h._acquire_bookmaker(book)
+                self.assertIs(type(first), classes[book])
+                self.assertIs(first._driver, driver)
+                first._last_owned_prepared = object()
+                again, _, _, _ = h._acquire_bookmaker(book, pilot_guard=PilotArmGuard.disarmed())
+                self.assertIs(again, first)
+                self.assertIs(again._last_owned_prepared, first._last_owned_prepared)
+
     def test_live_requires_verified_history_on_both_legs_and_final_refund_on_first(self):
         from surebet.execution import adapters, state_machine
         from surebet.execution.adapters.base import BaseBrowserExecutionAdapter

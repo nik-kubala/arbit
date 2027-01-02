@@ -2429,12 +2429,35 @@ class _WarmBrowserPoolManager:
             self._close_slot_locked(slot, mark_error=f"{type(exc).__name__}: {exc}", reason=f"launch_failed:{type(exc).__name__}")
             raise
 
+    @staticmethod
+    def _bind_pilot_adapter(slot, attempt_id, pilot_guard):
+        """Bind an extended slot once, preserving its prepared selection across RPCs."""
+        from surebet.execution.adapters import ACTIVE_ADAPTER_CLASSES
+        book = slot.bookmaker
+        cls = ACTIVE_ADAPTER_CLASSES.get(book)
+        if (cls is None or cls.BOOKMAKER != book or account_access_stopped(book)
+                or cls.receipt_binding_verified is not True or cls.history_reread_verified is not True):
+            raise RuntimeError("adapter_unverified")
+        previous = slot.adapter
+        if getattr(previous, "_live_bound", None) == attempt_id:
+            if type(previous) is not cls:
+                raise RuntimeError("adapter_changed")
+            return
+        detach = getattr(previous, "detach_oopif", None)
+        if callable(detach):
+            detach()
+        adapter = cls(slot.driver, pilot_guard=pilot_guard, poll_interval_s=BROKER_ADAPTER_POLL_INTERVAL_S,
+                      minimal_prep_screenshots=True)
+        adapter._live_bound = attempt_id
+        slot.adapter = adapter
+
     def acquire_slot_adapter(
         self,
         bookmaker: str,
         *,
         pilot_guard: Any = None,
         draining=None,
+        live_attempt=None,
     ) -> tuple[Any, Any, str, float]:
         """Acquire ``(adapter, driver, browser_mode, browser_ready_ms)`` for ``bookmaker``.
 
@@ -2476,7 +2499,9 @@ class _WarmBrowserPoolManager:
                     if account_access_stopped(bookmaker):
                         self._close_slot_locked(slot, reason="access_stop")
                         raise RuntimeError("access_stop")
-                    if bookmaker in NON_LIVE_BOOKMAKERS and not getattr(slot.adapter, '_live_bound', False):
+                    if live_attempt is not None:
+                        self._bind_pilot_adapter(slot, live_attempt, pilot_guard)
+                    elif bookmaker in NON_LIVE_BOOKMAKERS:
                         _ensure_repo_on_syspath()
                         from surebet.execution.adapters.driver import ActiveCdpPageDriver
                         if self._slot_launcher is None or isinstance(slot.driver, ActiveCdpPageDriver):
@@ -2500,6 +2525,13 @@ class _WarmBrowserPoolManager:
 
             slot.state = "warming"
             adapter, driver = self._launch_slot_locked(slot, pilot_guard=pilot_guard, draining=draining)
+            if live_attempt is not None:
+                try:
+                    self._bind_pilot_adapter(slot, live_attempt, pilot_guard)
+                    adapter = slot.adapter
+                except Exception:
+                    self._close_slot_locked(slot, reason="adapter_unverified")
+                    raise
             if account_access_stopped(bookmaker):
                 self._close_slot_locked(slot, reason="access_stop")
                 raise RuntimeError("access_stop")
@@ -3651,8 +3683,9 @@ class ExecBrokerHandler:
     def _pilot_pair_ready(pair):
         """Local adapter ceiling only. Never open a page or trust a capability from RPC."""
         from surebet.execution.adapters import ACTIVE_ADAPTER_CLASSES, BaseBrowserExecutionAdapter
+        from surebet.execution.live_policy import valid_pair
         from surebet.execution.state_machine import supports_final_refund
-        if (_is_dry_only_pair(pair) or any(account_access_stopped(b) for b in pair)
+        if (not valid_pair(pair, "LIVE") or any(account_access_stopped(b) for b in pair)
                 or not supports_final_refund(pair[0])):
             return False
         for book in pair:
@@ -4117,7 +4150,12 @@ class ExecBrokerHandler:
                 with self._state_lock:
                     return (bookmaker in self._bookmaker_op_in_flight and bookmaker in self._pair
                             and self._pilot_draining())
-            return self._browsers.acquire_slot_adapter(bookmaker, pilot_guard=pilot_guard, draining=draining)
+            with self._state_lock:
+                live_attempt = (self._active_attempt_id if bookmaker in NON_LIVE_BOOKMAKERS
+                                and bookmaker in self._pair and not self._active_dry_run and self._committed_pilot()
+                                else None)
+            return self._browsers.acquire_slot_adapter(bookmaker, pilot_guard=pilot_guard, draining=draining,
+                                                      live_attempt=live_attempt)
         if hasattr(self._browsers, "acquire_slot_adapter"):
             return self._browsers.acquire_slot_adapter(bookmaker, pilot_guard=pilot_guard)
         t0 = time.monotonic()
@@ -4339,7 +4377,7 @@ class ExecBrokerHandler:
                     market_id=p.get("market_id"),
                     event_name=p.get("event_name"),
                     expected_odds=exp_odds,
-                    **({"fixture": p.get("fixture")} if bookmaker in NON_LIVE_BOOKMAKERS else {}),
+                    **({"fixture": p.get("fixture")} if self._active_dry_run and bookmaker in NON_LIVE_BOOKMAKERS else {}),
                     allow_balance_below_stake=bool(self._active_dry_run),
                     audit=session,
                     leg=p.get("leg"),
@@ -5171,7 +5209,7 @@ class ExecBrokerHandler:
                     if bk not in self._touched_slots:
                         continue
                     clean = self._clear_own_slot(bk, proof, self._active_audit_session)
-                    if _is_dry_only_pair(self._pair):
+                    if self._active_dry_run and _is_dry_only_pair(self._pair):
                         self._touched_slots.discard(bk)
                     if not clean:
                         # Never report cleared; the slot is retired so it cannot stay "ready".
