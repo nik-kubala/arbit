@@ -1504,7 +1504,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
         if bookmaker == "TipsportSK" and host in ("www.tipsport.sk", "tipsport.sk") and _tipsport_account_visible(page):
             auth_markers.append("tipsport:client_menu_account")
 
-    if session_denied(lambda sel: _session_nodes(page, sel)):
+    if session_denied(lambda sel: _session_nodes(page, sel), bookmaker=bookmaker):
         return _make_report(logged_in=False, status="needs_attention", reason="conflicting_session",
                             gate_blocked=False, gate_kind="none", gate_reason="ok")
     problem = marker_problem(bool(auth_markers), bool(guest_markers))

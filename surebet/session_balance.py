@@ -224,11 +224,15 @@ def _visible(nodes: Iterable[Any]):
         yield node
 
 
-def session_denied(query_all: Callable[[str], Iterable[Any]]) -> bool:
+def session_denied(query_all: Callable[[str], Iterable[Any]], *, bookmaker: str = "") -> bool:
     """Contradictory header evidence cannot prove login or justify automatic relogin."""
     try:
         query_all = _session_query(query_all)
         for sel in SESSION_DENIAL_SELECTORS:
+            # Fortuna sports sections also use <header>. Only a login flag
+            # can deny access here; cash still checks every ancestor in _ROOTS.
+            if bookmaker == "FortunaSK" and sel == "header":
+                sel = "header[data-logged-in]"
             for index, node in enumerate(query_all(sel)):
                 if index >= MAX_SESSION_NODES:
                     return True

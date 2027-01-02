@@ -838,7 +838,7 @@ def inspect_session_dom(
             auth_markers.append("tipsport_client_menu")
         balances = TIPSPORT_BALANCE_SELECTORS
 
-    if session_denied(driver.query_all):
+    if session_denied(driver.query_all, bookmaker=bookmaker):
         return attention("conflicting_session")
     problem = marker_problem(bool(auth_markers), bool(guest_markers))
     if problem:

@@ -467,6 +467,20 @@ class SessionEvidenceTests(unittest.TestCase):
                 self.assertEqual(raw["logged_in"], logged_in)
                 self.assertTrue(raw["balance_minor"] == expected)
 
+    def test_fortuna_sports_headers_do_not_deny_login_or_prove_cash(self):
+        from ..session_balance import MAX_SESSION_NODES
+
+        cells = {"button#my-account-button": [FakeElement()], "#user-box .money": [FakeElement(text=_CASH)]}
+        self.assert_session_reads("FortunaSK", cells, expected=_CENTS)
+        sections = [FakeElement() for _ in range(MAX_SESSION_NODES + 1)]
+        denied = FakeElement(attrs={"data-logged-in": " FaLSe "})
+        flags = [FakeElement(attrs={"data-logged-in": "true"}) for _ in sections]
+        for headers, authenticated in (([], True), ([denied], False), (flags, False)):
+            with self.subTest(flags=len(headers)):
+                self.assert_session_reads("FortunaSK", {
+                    **cells, "header": sections + headers, "header[data-logged-in]": headers,
+                }, expected=None, logged_in=authenticated)
+
     def test_nike_explicit_guest_and_header_conflicts(self):
         for case, attrs in (("valid", {}), ("guest", {"data-logged-in": "false"}),
                             ("currency", {"data-currency": "USD"})):
