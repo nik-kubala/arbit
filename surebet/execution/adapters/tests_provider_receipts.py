@@ -34,6 +34,23 @@ def _case(leg=1, rejected=False):
 
 
 class ProviderReceiptTests(unittest.TestCase):
+    def test_receipt_must_match_an_allowed_role_and_actual_intent(self):
+        from ..pilot_contracts import LIVE_CAPABILITIES
+        for leg in (1, 2):
+            row, context = _case(leg)
+            for book in (*LIVE_CAPABILITIES, "Stake"):
+                with self.subTest(book=book, leg=leg):
+                    rows = [dict(row, bookmaker=book)]
+                    if book == "Stake" or (leg == 1 and book == "Synottip"):
+                        with self.assertRaisesRegex(ReceiptError, "receipt_unbound"):
+                            ProviderReceipt(**rows[0])
+                    else:
+                        bound = dict(context, request=replace(context["request"], bookmaker=book),
+                                     result=replace(context["result"], bookmaker=book))
+                        self.assertEqual(bind_provider_receipt(rows, **bound).bookmaker, book)
+                    if book != row["bookmaker"]:
+                        self.denied("receipt_unbound", rows, **context)
+
     def denied(self, code, rows, **context):
         with self.assertRaises(ReceiptError) as error:
             bind_provider_receipt(rows, **context)
@@ -86,8 +103,9 @@ class ProviderReceiptTests(unittest.TestCase):
     def test_typed_input_checks_scope_and_does_not_infer_first_leg_protection(self):
         row, context = _case()
         proof = bind_provider_receipt([row], **context)
-        for patch, code in ((dict(bookmaker="NikeSK"), "receipt_unbound"),
-                            (dict(leg=2), "receipt_unbound"),
+        for change in (dict(bookmaker="NikeSK"), dict(leg=2)):
+            self.denied("receipt_unbound", [replace(proof, **change)], **context)
+        for patch, code in ((dict(bookmaker="Synottip"), "receipt_unbound"),
                             (dict(storno_activated=None, ticket_storno_deadline_at=None), "receipt_terms_invalid"),
                             (dict(storno_activated=False, ticket_storno_deadline_at=None), "receipt_terms_invalid"),
                             (dict(ticket_storno_deadline_at=1004), "receipt_terms_invalid"),

@@ -2042,6 +2042,7 @@ def test_invocation_id_disposable_server_matrix_no_side_effects():
 
 def test_target_identity_proc_environ_empty_normalizes():
     """Only an empty value discovered in the target process normalizes to None."""
+    import select
     import subprocess
     import sys
     import surebet.scanner_control as ctl
@@ -2049,9 +2050,13 @@ def test_target_identity_proc_environ_empty_normalizes():
     if not os.path.isdir("/proc"):
         return
     for initial, expected in (("", None), ("test-service", "test-service")):
-        with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
+        with subprocess.Popen([sys.executable, "-c", "print('ready', flush=True); input()"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               env={**os.environ, "INVOCATION_ID": initial}) as child:
             try:
+                # On Linux Popen may return before /proc exposes the new environment.
+                assert select.select([child.stdout], [], [], 5)[0], "child startup timed out"
+                assert child.stdout.readline() == b"ready\n"
                 assert ctl.target_identity(child.pid)["invocation_id"] == expected
             finally:
                 child.communicate(b"\n", timeout=5)

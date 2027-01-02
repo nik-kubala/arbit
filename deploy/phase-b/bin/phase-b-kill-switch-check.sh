@@ -9,28 +9,25 @@
 # 2. Súbor kill-switchu (/etc/surebet-phase-b/kill-switch/live-armed) existuje, nie je symlink ani FIFO,
 #    vlastní ho root (uid 0) v root-owned adresári bez g+w/o+w, má práva 0400/0600/0440/0640
 #    a obsahuje PHASE_B_ARMED=1, ARMED_BY=..., ARMED_REASON=... a EXPIRES_AT_EPOCH > teraz.
-# 3. Hardvérový sentinel (/run/surebet-phase-b-hw/hw-killswitch-present) existuje v samostatnom
-#    root-owned adresári (oddelenom od RuntimeDirectory=surebet-phase-b) s prísnymi právami
-#    a obsahom HW_SENTINEL_PRESENT=1. Výnimka nie je prípustná.
-# 4. MemAvailable z /proc/meminfo (jednotka kB) >= 12 GiB (8 GiB prah Guard STOP na proxmox2 + 4 GiB strop Phase B).
+# 3. MemAvailable >= 9 GiB a CPU PSI some avg10 < 35 %.
 set -euo pipefail
 
 PY="${PHASE_B_PYTHON:-python3}"
 MODE="live"
 ARM_FILE="${PHASE_B_KILL_SWITCH_FILE:-/etc/surebet-phase-b/kill-switch/live-armed}"
-HW_SENTINEL="${PHASE_B_HW_SENTINEL_PATH:-/run/surebet-phase-b-hw/hw-killswitch-present}"
+CPU_PSI_PATH="/proc/pressure/cpu"
 MEMINFO_PATH="/proc/meminfo"
 ARM_FILE_EXPLICIT="0"
 TEST_EXPECTED_UID=""
 
 usage() {
   cat >&2 <<'EOF'
-Použitie: phase-b-kill-switch-check.sh [--mode live|dry-run|status] [--arm-file PATH] [--hw-sentinel PATH] [--meminfo PATH]
-  --mode=live            Predvolené: vyžaduje úplné viacnásobné ozbrojenie + 12 GiB MemAvailable (inak fail-closed).
+Použitie: phase-b-kill-switch-check.sh [--mode live|dry-run|status] [--arm-file PATH] [--cpu-psi PATH] [--meminfo PATH]
+  --mode=live            Vyžaduje ozbrojenie, MemAvailable >= 9 GiB a CPU PSI some avg10 < 35 %.
   --mode=dry-run         Povolí offline beh iba keď PHASE_B_LIVE_EXECUTION=0 (alebo nenastavené).
   --mode=status          Vypíše diagnostický stav všetkých faktorov bez chyby pri odzbrojenom stave.
   --arm-file PATH        Cesta k arm súboru kill-switchu.
-  --hw-sentinel PATH     Cesta k hardvérovému sentinelu (USB token / udev marker v /run/surebet-phase-b-hw).
+  --cpu-psi PATH         Cesta k /proc/pressure/cpu (pre offline testy).
   --meminfo PATH         Cesta k /proc/meminfo (pre offline testy).
   --test-expected-uid ID Iba pre offline testy spolu s --arm-file (nikdy z env premenných).
   -h, --help             Zobrazí túto nápovedu.
@@ -49,11 +46,11 @@ while [ "$#" -gt 0 ]; do
       ARM_FILE="$2"; ARM_FILE_EXPLICIT="1"; shift 2 ;;
     --arm-file=*)
       ARM_FILE="${1#*=}"; ARM_FILE_EXPLICIT="1"; shift ;;
-    --hw-sentinel)
-      [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --hw-sentinel." >&2; exit 2; }
-      HW_SENTINEL="$2"; shift 2 ;;
-    --hw-sentinel=*)
-      HW_SENTINEL="${1#*=}"; shift ;;
+    --cpu-psi)
+      [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --cpu-psi." >&2; exit 2; }
+      CPU_PSI_PATH="$2"; shift 2 ;;
+    --cpu-psi=*)
+      CPU_PSI_PATH="${1#*=}"; shift ;;
     --meminfo)
       [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --meminfo." >&2; exit 2; }
       MEMINFO_PATH="$2"; shift 2 ;;
@@ -79,19 +76,20 @@ if [ -n "$TEST_EXPECTED_UID" ] && [ "$ARM_FILE_EXPLICIT" != "1" ]; then
   exit 2
 fi
 
-exec "$PY" -IB - "$MODE" "$ARM_FILE" "$HW_SENTINEL" "$MEMINFO_PATH" "$TEST_EXPECTED_UID" <<'PYEOF'
+exec "$PY" -IB - "$MODE" "$ARM_FILE" "$CPU_PSI_PATH" "$MEMINFO_PATH" "$TEST_EXPECTED_UID" <<'PYEOF'
+from decimal import Decimal
 import os
+import re
 import stat
 import sys
 import time
 
-mode, arm_file, hw_sentinel, meminfo_path, test_uid_raw = sys.argv[1:6]
+mode, arm_file, cpu_psi_path, meminfo_path, test_uid_raw = sys.argv[1:6]
 
 GUARD_STOP_GIB = 8
-PHASE_B_HEADROOM_GIB = 4
-HARD_MIN_GIB = GUARD_STOP_GIB + PHASE_B_HEADROOM_GIB  # 12 GiB
+PHASE_B_HEADROOM_GIB = 1
+HARD_MIN_GIB = GUARD_STOP_GIB + PHASE_B_HEADROOM_GIB
 MAX_ARM_BYTES = 16384
-MAX_HW_BYTES = 4096
 MAX_MEMINFO_BYTES = 65536
 ALLOWED_FILE_MODES = frozenset({0o400, 0o600, 0o440, 0o640})
 
@@ -111,7 +109,6 @@ else:
 
 live_env = os.environ.get("PHASE_B_LIVE_EXECUTION", "0")
 exec_mode_env = os.environ.get("PHASE_B_EXECUTION_MODE")
-require_hw_raw = os.environ.get("PHASE_B_REQUIRE_HW_SENTINEL", "1")
 min_mem_raw = os.environ.get("PHASE_B_MIN_MEM_AVAILABLE_GIB", str(HARD_MIN_GIB))
 
 
@@ -204,62 +201,24 @@ def check_arm_file(path: str) -> tuple[dict[str, str], list[str]]:
     return kv, errs
 
 
-def check_hw_sentinel(path: str) -> list[str]:
-    if require_hw_raw != "1":
-        return ["PHASE_B_REQUIRE_HW_SENTINEL musí byť 1"]
-    if not path:
-        return ["hardvérový sentinel: prázdna cesta"]
-    errs = check_parent_dir(path, "hardvérový sentinel")
-    # Najprv lstat len pre detekciu symlinku alebo blokového/znakového zariadenia (ktoré neotvárame).
+def check_cpu(path: str) -> list[str]:
     try:
-        lst = os.lstat(path)
-    except OSError:
-        return errs + ["hardvérový sentinel chýba"]
-    if stat.S_ISLNK(lst.st_mode):
-        return errs + ["hardvérový sentinel nesmie byť symlink"]
-    if stat.S_ISCHR(lst.st_mode) or stat.S_ISBLK(lst.st_mode):
-        if lst.st_uid != expected_uid:
-            errs.append(f"hardvérový sentinel: vyžadované UID {expected_uid}")
-        dmode = stat.S_IMODE(lst.st_mode)
-        if dmode & 0o027:
-            errs.append(f"nebezpečné práva hardvérového sentinelu: {oct(dmode)} (zakázané g+w alebo o+rwx)")
-        return errs
-
-    # Pre obyčajný súbor jediné otvorenie s O_NOFOLLOW|O_NONBLOCK + fstat(fd) bez TOCTOU.
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return errs + ["hardvérový sentinel sa nedá otvoriť"]
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-            return errs + ["hardvérový sentinel musí byť samostatný obyčajný súbor alebo zariadenie"]
-        if st.st_uid != expected_uid:
-            errs.append(f"hardvérový sentinel: vyžadované UID {expected_uid}")
-        fmode = stat.S_IMODE(st.st_mode)
-        if fmode & 0o027:
-            errs.append(f"nebezpečné práva hardvérového sentinelu: {oct(fmode)} (zakázané g+w alebo o+rwx)")
-        if st.st_size == 0 or st.st_size > MAX_HW_BYTES:
-            errs.append(f"neplatná veľkosť hardvérového sentinelu ({st.st_size} B, max {MAX_HW_BYTES} B)")
-        with os.fdopen(fd, "rb") as f:
-            fd = -1
-            raw = f.read(MAX_HW_BYTES + 1)
-        if len(raw) == 0 or len(raw) > MAX_HW_BYTES:
-            errs.append(f"hardvérový sentinel prekročil povolenú veľkosť ({len(raw)} B, max {MAX_HW_BYTES} B)")
-            return errs
-    finally:
-        if fd >= 0:
-            os.close(fd)
-    try:
-        data = raw.decode("utf-8", errors="strict")
-    except UnicodeDecodeError:
-        return errs + ["hardvérový sentinel nie je platné UTF-8"]
-    kv, parse_errs = parse_kv(data)
-    errs.extend(f"hardvérový sentinel: {e}" for e in parse_errs)
-    if kv != {"HW_SENTINEL_PRESENT": "1"}:
-        errs.append("hardvérový sentinel neobsahuje HW_SENTINEL_PRESENT=1")
-    return errs
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise ValueError
+            raw = f.read(MAX_MEMINFO_BYTES + 1)
+        if len(raw) > MAX_MEMINFO_BYTES:
+            raise ValueError
+        some, = (line for line in raw.decode("ascii").splitlines() if line.lstrip().startswith("some"))
+        num = r"([0-9]+(?:\.[0-9]+)?)"
+        match = re.fullmatch(rf"some +avg10={num} +avg60={num} +avg300={num} +total=[0-9]+", some)
+        if not match or any(Decimal(value) > 100 for value in match.groups()):
+            raise ValueError
+        if Decimal(match[1]) >= 35:
+            return ["CPU PSI some avg10 ≥ 35 %"]
+    except (OSError, ValueError):
+        return ["CPU PSI: chýba jednoznačná platná metrika"]
+    return []
 
 
 def check_memavailable(path: str) -> tuple[float | None, list[str]]:
@@ -341,7 +300,7 @@ if os.environ.get("PHASE_B_KILL_SWITCH", "0") != "0":
 
 arm_kv, arm_errs = check_arm_file(arm_file)
 reasons.extend(arm_errs)
-reasons.extend(check_hw_sentinel(hw_sentinel))
+reasons.extend(check_cpu(cpu_psi_path))
 avail_gib, mem_errs = check_memavailable(meminfo_path)
 reasons.extend(mem_errs)
 if not arm_errs and int(arm_kv["EXPIRES_AT_EPOCH"]) <= time.time():

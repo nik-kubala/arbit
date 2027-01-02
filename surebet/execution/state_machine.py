@@ -64,7 +64,8 @@ from .policy import (
     evaluate_pilot_policy,
 )
 from . import pilot_settlement
-from .storno import OrderedLeg, canonical_bookmaker, evaluate_storno_window, get_storno_rule, select_leg_order
+from .storno import (PILOT_V2_STORNO_RESERVE_S, OrderedLeg, canonical_bookmaker,
+                     evaluate_storno_window, get_storno_rule, select_leg_order)
 
 OFFLINE_ONLY_PHASE_B: bool = True
 PHASE_B_LIVE_EXECUTION_ENV: str = "PHASE_B_LIVE_EXECUTION"
@@ -185,6 +186,14 @@ def credit_finality(bookmaker: str, source: str, status: str | None) -> CreditFi
     if (bookmaker, source, status) in _FINAL_CREDIT_STATUSES:
         return CreditFinality.FINAL
     return CreditFinality.UNKNOWN
+
+
+def supports_final_refund(bookmaker: str) -> bool:
+    """Whether an independent source can ever prove final credit for this first leg."""
+    return any(book == bookmaker and source in ALLOWED_LEDGER_REFUND_SOURCES
+               and type(status) is str and bool(status.strip())
+               and credit_finality(book, source, status) is CreditFinality.FINAL
+               for book, source, status in _FINAL_CREDIT_STATUSES)
 
 
 @dataclass(frozen=True)
@@ -578,7 +587,8 @@ def _receipt_evidence(activated: bool | None, deadline: float | None) -> dict[st
     return evidence
 
 
-def _protection_block(leg: LegQuote, accepted_at: float, now: float, is_live: bool, margin: float) -> str | None:
+def _protection_block(leg: LegQuote, accepted_at: float, now: float, is_live: bool, margin: float,
+                      *, pilot_v2_submit: bool = False) -> str | None:
     """R16 describes a ticket; an intent additionally needs positive time within the hard cap."""
     if leg.storno_verified is not True:
         return "storno_unverified"
@@ -587,10 +597,15 @@ def _protection_block(leg: LegQuote, accepted_at: float, now: float, is_live: bo
     window = evaluate_storno_window(
         leg.bookmaker, accepted_at, now, event_start_at=leg.event_start_at, is_live=is_live or leg.is_live,
         storno_activated=leg.storno_activated, ticket_deadline_at=leg.ticket_storno_deadline_at,
-        safety_margin_sec=margin,
+        safety_margin_sec=0 if pilot_v2_submit else margin,
     )
     if not window.eligible or window.remaining_sec is None or window.remaining_sec <= 0:
         return window.reason or "storno_window_expired"
+    if pilot_v2_submit:
+        # A veto on a new bet must leave the remaining time available for cancellation.
+        end = min(Decimal(str(window.deadline_at)), Decimal(str(accepted_at)) + receipt_window_seconds(leg.bookmaker))
+        if Decimal(str(now)) + max(Decimal(str(margin)), PILOT_V2_STORNO_RESERVE_S) >= end:
+            return "storno_reserve_exhausted"
     if window.rule.window_seconds is not None:
         remaining = Decimal(str(accepted_at)) + window.rule.window_seconds - Decimal(str(now))
         if remaining <= 0 or remaining < Decimal(str(margin)):
@@ -636,7 +651,9 @@ def _event_to_dict(event: EventIdentity | Mapping[str, Any] | None) -> dict[str,
         revalidation = event.get("revalidation")
         ambiguous = (any(k in event for k in ("settlement_proof", "settlement_risk_codes", "pilot"))
                      or isinstance(revalidation, Mapping) and "pilot" in revalidation)
-        if "pilot_plan" in event:
+        if pilot_settlement.is_v2(event.get("pilot_plan")):
+            ambiguous |= pilot_settlement.event_conflict(event, event["pilot_plan"])
+        elif "pilot_plan" in event:
             ambiguous |= pilot_settlement.publication_conflict({k: v for k, v in event.items() if k != "pilot_plan"})
         return {
             **({"pilot_plan": None if ambiguous else event["pilot_plan"]}
@@ -856,6 +873,17 @@ class ExecutionStateMachine:
     @property
     def leg2(self) -> LegQuote:
         return self.ordered_legs[1]
+
+    def _receipt_leg(self, number: int) -> LegQuote:
+        """Provider proofs use the bookmaker's side. Policy and exposure use the canonical side."""
+        quotes = self.ordered_legs
+        planned = quotes[number - 1]
+        plan = (self.snapshot.get("event") or {}).get("pilot_plan")
+        if not pilot_settlement.is_v2(plan):
+            return planned
+        if pilot_settlement.risks(plan, quotes=quotes):
+            raise ExecutionError("Invalid receipt selection plan")
+        return replace(planned, outcome=plan["legs"][number - 1]["native_role"])
 
     @property
     def is_terminal(self) -> bool:
@@ -1077,6 +1105,7 @@ class ExecutionStateMachine:
             return evaluate_policy(policy, quotes, now_ts, **kwargs)
         evidence = event.get("pilot_plan")
         if (plan is not None and "pilot_min_roi_bp" in plan
+                and (not pilot_settlement.is_v2(evidence) or event.get("receipt_schema") == "provider_receipt/v1")
                 and not pilot_settlement.risks(evidence, quotes=quotes,
                      stakes=(snap["planned_leg1_cents"], snap["planned_leg2_cents"]))
                 and event["sport"] == evidence["sport"]):
@@ -1148,8 +1177,10 @@ class ExecutionStateMachine:
                 issues.append(PolicyIssue(f"leg{index}_missing_native_ids", "Incomplete native selection identity"))
         if l2.event_start_at is None:
             issues.append(PolicyIssue("missing_event_start", "Leg 2 freshness requires a planned start time"))
-        if pol.require_online_cancellable_leg1:
-            block = _protection_block(l1, now_ts, now_ts, bool(snap["is_live"]), pol.storno_safety_margin_sec)
+        v2 = pilot_settlement.is_v2((snap["event"] or {}).get("pilot_plan"))
+        if pol.require_online_cancellable_leg1 or v2:
+            block = _protection_block(l1, now_ts, now_ts, bool(snap["is_live"]), pol.storno_safety_margin_sec,
+                                      pilot_v2_submit=v2)
             if block:
                 issues.append(PolicyIssue(block, "Leg 1 protection unavailable"))
         elif l1.event_start_at is None:
@@ -1288,6 +1319,9 @@ class ExecutionStateMachine:
         )
         expired = (prepared_deadline_at is not None and
                    (prepared_deadline_at <= now_ts or prepared_deadline_at - now_ts < self.policy.storno_safety_margin_sec))
+        if pilot_settlement.is_v2((self.snapshot["event"] or {}).get("pilot_plan")):
+            expired = (prepared_deadline_at is None or prepared_deadline_at - now_ts <=
+                       max(self.policy.storno_safety_margin_sec, PILOT_V2_STORNO_RESERVE_S))
         rollback = self._clock_rolled_back(now_ts)
         if not eval_res.allowed or w is None or w <= 0 or expired or rollback:
             reasons = list(eval_res.block_codes)
@@ -1394,7 +1428,7 @@ class ExecutionStateMachine:
             row = proof_receipt(wire)
         except ValueError:
             raise ExecutionError("Invalid submit proof") from None
-        planned = self.ordered_legs[leg - 1]
+        planned = self._receipt_leg(leg)
         submitted = self.runtime.get(f"leg{leg}_submitted_at")
         # A late idempotent ACK is checked at the original commit time. The
         # journal still compares the entire command digest before replay.
@@ -1931,7 +1965,7 @@ class ExecutionStateMachine:
         self._history_evidence(1, proof, now_ts, outcome, ticket_id, accepted_cents, accepted_odds, accepted_at)
 
         if outcome == "rejected":
-            _require_submission_proof(proof, self.leg1, f"{self.execution_id}:LEG1",
+            _require_submission_proof(proof, self._receipt_leg(1), f"{self.execution_id}:LEG1",
                                       self.runtime.get("leg1_submitted_at"), now_ts, rejected=True,
                                       ticket_id=ticket_id, accepted_at=accepted_at, accepted_cents=accepted_cents,
                                       accepted_odds=accepted_odds)
@@ -1968,7 +2002,7 @@ class ExecutionStateMachine:
             raise ExecutionError("Provider evidence does not establish this Leg 1 acceptance")
         if isinstance(proof, Leg1ReceiptProof) and (
                 proof.intent_id != f"{self.execution_id}:LEG1" or proof.accepted_at != accepted_at
-                or not _same_selection(self.leg1, proof)):
+                or not _same_selection(self._receipt_leg(1), proof)):
             raise ExecutionError("Leg 1 receipt does not match the fill")
         sub_at = self.runtime.get("leg1_submitted_at")
         if sub_at is not None and float(accepted_at) < float(sub_at):
@@ -2129,6 +2163,10 @@ class ExecutionStateMachine:
         self._assert_state_in({ExecutionState.LEG1_CONFIRMED, ExecutionState.LEG1_CAPPED}, "enter_leg2_recalc")
 
         pilot = "pilot_min_roi_bp" in self.snapshot
+        if pilot_settlement.is_v2((self.snapshot["event"] or {}).get("pilot_plan")):
+            if (f_l2 != parse_price_fraction(self.leg2.price)
+                    or _parse_stored_price(self.runtime.get("leg1_accepted_odds")) != parse_price_fraction(self.leg1.price)):
+                unavail_reasons.append("pilot_price_changed")
         pilot_s2 = None
         if pilot and not unavail_reasons:
             pilot_s2 = self.pilot_hedge_cents(f_l2, daily_turnover_remaining_cents)
@@ -2334,6 +2372,11 @@ class ExecutionStateMachine:
         from .live_policy import fresh_hedge
 
         planned_leg2 = self.leg2
+        v2 = pilot_settlement.is_v2((snap["event"] or {}).get("pilot_plan"))
+        if v2 and (f_l2 != parse_price_fraction(planned_leg2.price)
+                   or f_l2 != _parse_stored_price(rt.get("leg2_recalc_price"))
+                   or leg1_odds_frac != parse_price_fraction(self.leg1.price)):
+            reasons.append("pilot_price_changed")
         if self._clock_rolled_back(now_ts):
             reasons.append("storno_clock_rollback")
         if not _same_selection(planned_leg2, l2_q):
@@ -2343,6 +2386,10 @@ class ExecutionStateMachine:
         if not all(_same_future_start(planned_leg2.event_start_at, start, now_ts)
                    for start in (recalc_start, l2_q.event_start_at)):
             reasons.append("leg2_event_start_mismatch")
+        elif v2:
+            if (type(l2_q.confirmed_at) not in (int, float)
+                    or not 0 < leg1_accepted_at <= l2_q.confirmed_at <= now_ts):
+                reasons.append("leg2_hedge_not_fresh")
         elif not fresh_hedge(leg1_accepted_at, l2_q.confirmed_at, now_ts, l2_q.event_start_at):
             reasons.append("leg2_hedge_not_fresh")
         if f_l2 is None:
@@ -2391,10 +2438,13 @@ class ExecutionStateMachine:
         check_storno = pol.enforce_storno_window_before_leg2 and (
             pol.require_online_cancellable_leg1 or l1_rule.is_verified_online_cancellable
         )
-        if (check_storno or rt.get("leg1_protection_source") != "submit" or l1_rule.online_conditional
+        if (v2 or check_storno or rt.get("leg1_protection_source") != "submit" or l1_rule.online_conditional
                 or l1.ticket_storno_deadline_at is not None):
             margin = pol.storno_safety_margin_sec if storno_safety_margin_sec is None else storno_safety_margin_sec
-            block = _protection_block(l1, leg1_accepted_at, float(now_ts), bool(snap["is_live"]), margin)
+            if v2:
+                margin = max(margin, pol.storno_safety_margin_sec)
+            block = _protection_block(l1, leg1_accepted_at, float(now_ts), bool(snap["is_live"]), margin,
+                                      pilot_v2_submit=v2)
             if block:
                 reasons.append(block)
 
@@ -2719,7 +2769,7 @@ class ExecutionStateMachine:
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 2")
         self._history_evidence(2, proof, now_ts, outcome, ticket_id, accepted_cents, accepted_odds, accepted_at)
 
-        _require_submission_proof(proof, self.leg2, f"{self.execution_id}:LEG2",
+        _require_submission_proof(proof, self._receipt_leg(2), f"{self.execution_id}:LEG2",
                                   self.runtime.get("leg2_submitted_at"), now_ts, rejected=outcome == "rejected",
                                   ticket_id=ticket_id, accepted_at=accepted_at, accepted_cents=accepted_cents,
                                   accepted_odds=accepted_odds)

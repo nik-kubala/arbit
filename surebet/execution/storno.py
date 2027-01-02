@@ -74,6 +74,9 @@ class StornoRule:
         )
 
 
+PILOT_V2_STORNO_RESERVE_S = 3 + 2  # cancellation presses + response
+
+
 STORNO_MATRIX: dict[str, StornoRule] = {
     "FortunaSK": StornoRule(
         bookmaker="FortunaSK",

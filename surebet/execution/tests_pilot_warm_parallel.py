@@ -627,6 +627,12 @@ def _seed_logged_in_sessions(store: PilotStore, now_ts: float) -> None:
 
 
 class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
+    @staticmethod
+    def _legacy_handler():
+        from unittest.mock import Mock
+        return EXEC_BROKER.ExecBrokerHandler(browser_manager=Mock(), lock_file="",
+                                             env={"PHASE_B_LIVE_EXECUTION": "1"})
+
     def _historical_terms(self):
         # R24 simulates larger, adjustable stakes. Its broker cannot obtain
         # the fixed micro mandate; test that independent boundary separately.
@@ -646,9 +652,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         for cls in (FortunaSKAdapter, NikeSKAdapter, TipsportDryRunAdapter):
             with self.subTest(adapter=cls.__name__):
                 adapter = cls.__new__(cls)
-                handler = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
+                handler = self._legacy_handler()
                 handler._pair = ("FortunaSK", cls.BOOKMAKER)
-                handler._state_lock = threading.RLock()
                 handler._active_audit_session = object()
                 handler._slot_tab_count = lambda _: 1
                 handler._active_dry_run = False
@@ -672,13 +677,11 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             for change in ({"market_id": "different"}, {"selection_id": "different"},
                            {"market_id": None}, {"selection_id": None}, {"verified": False}):
                 with self.subTest(book=book, change=change):
-                    handler = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
+                    handler = self._legacy_handler()
                     handler._active_dry_run = False
                     handler._active_attempt_id = "offline"
                     handler._pair = ("FortunaSK", "NikeSK")
-                    handler._env = {"PHASE_B_LIVE_EXECUTION": "1"}
                     handler._first_accepted = bool(index)
-                    handler._state_lock = threading.RLock()
                     handler._active_audit_session = Mock()
                     prep = SimpleNamespace(ready=True, bookmaker=book, stake_eur=5, observed_odds=Decimal("2.10"),
                                            market_id=change.get("market_id", "m"), selection_id=change.get("selection_id", "s"))
@@ -708,13 +711,11 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         for index, book in enumerate(("FortunaSK", "NikeSK")):
             for fault in ("foreign", "absent", "intent", "ticket", "missing_press", "late", "stale", "bound", "old_fill"):
                 with self.subTest(book=book, fault=fault):
-                    h = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
+                    h = self._legacy_handler()
                     h._active_dry_run = False
                     h._active_attempt_id = "offline"
                     h._pair = ("FortunaSK", "NikeSK")
-                    h._env = {"PHASE_B_LIVE_EXECUTION": "1"}
                     h._first_accepted = bool(index)
-                    h._state_lock = threading.RLock()
                     h._active_audit_session = Mock()
                     intent = f"pilot-offline:LEG{index+1}"
                     prep = SimpleNamespace(ready=True, bookmaker=book, stake_eur=5, observed_odds=Decimal("2.10"),
@@ -767,10 +768,9 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
     def test_expired_or_backdated_storno_never_reaches_adapter(self):
         from unittest.mock import Mock, patch
-        h = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
+        h = self._legacy_handler()
         h._active_dry_run = False
         h._pair = ("FortunaSK", "NikeSK")
-        h._env = {"PHASE_B_LIVE_EXECUTION": "1"}
         h._make_live_guard_if_authorized = Mock()
         h._acquire_bookmaker = Mock()
         for requested, deadline in ((1001., None), (1001., 1002.), (1001., 1101.), (1003., 1005.)):

@@ -331,14 +331,14 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertIn("PHASE_B_LIVE_EXECUTION=0", envs)
         self.assertIn("SUREBET_PHASE_B_ALLOW_DIRECT=0", envs)
         self.assertIn("PREFILL_PROXY_FAIL_CLOSED=1", envs)
-        self.assertIn("PHASE_B_REQUIRE_HW_SENTINEL=1", envs)
+        self.assertIn("PHASE_B_MIN_MEM_AVAILABLE_GIB=9", envs)
 
         # Preflight ExecStartPre hooks.
         pre = "\n".join(svc.get("ExecStartPre", []))
         self.assertIn("phase-b-proxy-guard.sh", pre)
         self.assertIn("--require-bookmakers", pre)
         self.assertIn("phase-b-kill-switch-check.sh --mode=live", pre)
-        self.assertIn("PHASE_B_HW_SENTINEL_PATH=/run/surebet-phase-b-hw/hw-killswitch-present", envs)
+        self.assertFalse(any("HW_SENTINEL" in value for value in envs))
         self.assertIn("PHASE_B_BOOKMAKERS=fortuna,nike,tipos,synottip,stake,tipsport,monacobet", envs)
         # P1-3: writable HOME/XDG dirs under /var/lib/surebet-phase-b/tmp for Chromium under ProtectSystem=strict.
         self.assertIn("HOME=/var/lib/surebet-phase-b/tmp", envs)
@@ -346,8 +346,8 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertIn("XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache", envs)
         ro_paths = " ".join(svc.get("ReadOnlyPaths", []))
         rw_paths = " ".join(svc.get("ReadWritePaths", []))
-        self.assertIn("/run/surebet-phase-b-hw", ro_paths)
-        self.assertNotIn("/run/surebet-phase-b-hw", rw_paths)
+        self.assertIn("/etc/surebet-phase-b", ro_paths)
+        self.assertNotIn("/etc/surebet-phase-b", rw_paths)
 
         # Strong systemd sandboxing directives (P1-3: omit MemoryDenyWriteExecute and RestrictNamespaces for Chromium).
         for directive, expected in (
@@ -428,12 +428,11 @@ class TestStaticSystemdAndEnvTemplates(unittest.TestCase):
         self.assertEqual(env["PHASE_B_GROUP"], "surebet-exec")
         self.assertEqual(env["PHASE_B_GUARD_MIN_AVAILABLE_GIB"], "8")
         self.assertEqual(env["PHASE_B_MEMORY_MAX_GIB"], "4")
-        self.assertEqual(env["PHASE_B_MIN_MEM_AVAILABLE_GIB"], "12")
+        self.assertEqual(env["PHASE_B_MIN_MEM_AVAILABLE_GIB"], "9")
         self.assertEqual(env["PHASE_B_VNC_LISTEN"], "127.0.0.1")
         self.assertEqual(env["PHASE_B_VNC_PORT"], "5999")
         self.assertEqual(env["PHASE_B_XVFB_DISPLAY"], "99")
-        self.assertEqual(env["PHASE_B_HW_SENTINEL_PATH"], "/run/surebet-phase-b-hw/hw-killswitch-present")
-        self.assertEqual(env["PHASE_B_HW_RUN_DIR"], "/run/surebet-phase-b-hw")
+        self.assertFalse(any("_HW_" in key for key in env))
         self.assertEqual(env["PHASE_B_BOOKMAKERS"], "fortuna,nike,tipos,synottip,stake,tipsport,monacobet")
 
         proxy_data = json.loads((ENV_DIR / "proxy.json.example").read_text(encoding="utf-8"))
@@ -458,8 +457,8 @@ class TestProvisionScript(unittest.TestCase):
             self.assertIn("surebet-exec", out)
             self.assertIn("/var/lib/surebet-phase-b", out)
             self.assertIn("/run/surebet-phase-b", out)
-            self.assertIn("/run/surebet-phase-b-hw", out)
-            self.assertIn("/etc/tmpfiles.d/surebet-phase-b.conf", out)
+            self.assertNotIn("/run/surebet-phase-b-hw", out)
+            self.assertNotIn("/etc/tmpfiles.d/surebet-phase-b.conf", out)
             self.assertIn("/etc/surebet-phase-b", out)
             self.assertIn("0750", out)
             self.assertIn("0700", out)
@@ -804,9 +803,7 @@ class TestKillSwitchCheck(unittest.TestCase):
         *,
         avail_kib: int = 16 * 1024 * 1024,
         arm_mode: int = 0o640,
-        hw_mode: int = 0o640,
         arm_content: str | None = None,
-        hw_content: str = "HW_SENTINEL_PRESENT=1\n",
     ) -> tuple[Path, Path, Path]:
         os.chmod(directory, 0o700)
         arm = directory / "live-armed"
@@ -821,12 +818,11 @@ class TestKillSwitchCheck(unittest.TestCase):
         arm.write_text(arm_content, encoding="utf-8")
         os.chmod(arm, arm_mode)
 
-        hw = directory / "hw-sentinel"
-        hw.write_text(hw_content, encoding="utf-8")
-        os.chmod(hw, hw_mode)
+        psi = directory / "psi"
+        psi.write_text("some avg10=34.99 avg60=2.00 avg300=0.00 total=1\n")
 
         mem = self._make_meminfo(directory, avail_kib)
-        return arm, hw, mem
+        return arm, psi, mem
 
     def test_default_env_denies_live_and_allows_dry_run(self) -> None:
         res_default = run_script(KILL_SWITCH_SCRIPT, [])
@@ -848,13 +844,13 @@ class TestKillSwitchCheck(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
             # 16 GiB available -> allowed.
-            arm, hw, mem = self._make_full_mock_arm(d, avail_kib=16 * 1024 * 1024)
+            arm, psi, mem = self._make_full_mock_arm(d, avail_kib=16 * 1024 * 1024)
             res = run_script(
                 KILL_SWITCH_SCRIPT,
                 [
                     "--mode=live",
                     "--arm-file", str(arm),
-                    "--hw-sentinel", str(hw),
+                    "--cpu-psi", str(psi),
                     "--meminfo", str(mem),
                     "--test-expected-uid", uid,
                 ],
@@ -863,15 +859,14 @@ class TestKillSwitchCheck(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertIn("KILL-SWITCH LIVE ARMED OK", res.stdout)
 
-            # Exact 12 GiB boundary (8 GiB Guard STOP + 4 GiB Phase B MemoryMax=4G) -> allowed.
-            exact_12g = 12 * 1024 * 1024
-            mem_exact = self._make_meminfo(d, exact_12g, "meminfo_12g")
+            exact_9g = 9 * 1024 * 1024
+            mem_exact = self._make_meminfo(d, exact_9g, "meminfo_9g")
             res_exact = run_script(
                 KILL_SWITCH_SCRIPT,
                 [
                     "--mode=live",
                     "--arm-file", str(arm),
-                    "--hw-sentinel", str(hw),
+                    "--cpu-psi", str(psi),
                     "--meminfo", str(mem_exact),
                     "--test-expected-uid", uid,
                 ],
@@ -879,14 +874,14 @@ class TestKillSwitchCheck(unittest.TestCase):
             )
             self.assertEqual(res_exact.returncode, 0, res_exact.stderr)
 
-            # 1 KiB below 12 GiB -> DENIED.
-            mem_just_under = self._make_meminfo(d, exact_12g - 1, "meminfo_under")
+            # 1 KiB below 9 GiB -> DENIED.
+            mem_just_under = self._make_meminfo(d, exact_9g - 1, "meminfo_under")
             res_under = run_script(
                 KILL_SWITCH_SCRIPT,
                 [
                     "--mode=live",
                     "--arm-file", str(arm),
-                    "--hw-sentinel", str(hw),
+                    "--cpu-psi", str(psi),
                     "--meminfo", str(mem_just_under),
                     "--test-expected-uid", uid,
                 ],
@@ -902,7 +897,7 @@ class TestKillSwitchCheck(unittest.TestCase):
                 [
                     "--mode=live",
                     "--arm-file", str(arm),
-                    "--hw-sentinel", str(hw),
+                    "--cpu-psi", str(psi),
                     "--meminfo", str(mem_low),
                     "--test-expected-uid", uid,
                 ],
@@ -910,14 +905,13 @@ class TestKillSwitchCheck(unittest.TestCase):
             )
             self.assertNotEqual(res_low.returncode, 0)
 
-            # Attempting to weaken PHASE_B_MIN_MEM_AVAILABLE_GIB below 12 (e.g. 11 or 8) -> DENIED.
-            for bad_min in ("11", "8"):
+            for bad_min in ("0", "8"):
                 res_weaken = run_script(
                     KILL_SWITCH_SCRIPT,
                     [
                         "--mode=live",
                         "--arm-file", str(arm),
-                        "--hw-sentinel", str(hw),
+                        "--cpu-psi", str(psi),
                         "--meminfo", str(mem),
                         "--test-expected-uid", uid,
                     ],
@@ -929,37 +923,36 @@ class TestKillSwitchCheck(unittest.TestCase):
         uid = str(os.getuid())
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            arm, hw, mem = self._make_full_mock_arm(d)
+            arm, psi, mem = self._make_full_mock_arm(d)
 
             # 1. PHASE_B_LIVE_EXECUTION=0 even with full files -> DENIED.
             res = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem), "--test-expected-uid", uid],
+                ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(mem), "--test-expected-uid", uid],
                 {"PHASE_B_LIVE_EXECUTION": "0"},
             )
             self.assertNotEqual(res.returncode, 0)
 
-            # 2. Missing HW sentinel -> DENIED.
-            res = run_script(
-                KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(d / "missing-hw"), "--meminfo", str(mem), "--test-expected-uid", uid],
-                {"PHASE_B_LIVE_EXECUTION": "1"},
-            )
-            self.assertNotEqual(res.returncode, 0)
-
-            # 3. Trying to waive HW sentinel via env alone without HW_SENTINEL_WAIVED=1 in root arm file -> DENIED.
-            res = run_script(
-                KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(d / "missing-hw"), "--meminfo", str(mem), "--test-expected-uid", uid],
-                {"PHASE_B_LIVE_EXECUTION": "1", "PHASE_B_REQUIRE_HW_SENTINEL": "0"},
-            )
-            self.assertNotEqual(res.returncode, 0)
+            good = psi.read_text()
+            for sample in (good.replace("34.99", "35.00"), good * 2, good.replace("34.99", "NaN"),
+                           good.replace("avg60", "avg10"), "", None):
+                with self.subTest(sample=sample):
+                    psi.write_text(sample) if sample is not None else psi.unlink()
+                    res = run_script(
+                        KILL_SWITCH_SCRIPT,
+                        ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi),
+                         "--meminfo", str(mem), "--test-expected-uid", uid],
+                        {"PHASE_B_LIVE_EXECUTION": "1"},
+                    )
+                    self.assertEqual(res.returncode, 10)
+                    self.assertIn("CPU PSI", res.stderr)
+            psi.write_text(good)
 
             # 4. Non-root owned arm file WITHOUT --test-expected-uid -> DENIED (if running non-root).
             if os.getuid() != 0:
                 res = run_script(
                     KILL_SWITCH_SCRIPT,
-                    ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem)],
+                    ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(mem)],
                     {"PHASE_B_LIVE_EXECUTION": "1"},
                 )
                 self.assertNotEqual(res.returncode, 0)
@@ -970,7 +963,7 @@ class TestKillSwitchCheck(unittest.TestCase):
                 os.chmod(arm, bad_mode)
                 res = run_script(
                     KILL_SWITCH_SCRIPT,
-                    ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem), "--test-expected-uid", uid],
+                    ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(mem), "--test-expected-uid", uid],
                     {"PHASE_B_LIVE_EXECUTION": "1"},
                 )
                 self.assertNotEqual(res.returncode, 0, f"Should deny arm mode {oct(bad_mode)}")
@@ -981,7 +974,7 @@ class TestKillSwitchCheck(unittest.TestCase):
             os.symlink(arm, arm_link)
             res = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm_link), "--hw-sentinel", str(hw), "--meminfo", str(mem), "--test-expected-uid", uid],
+                ["--mode=live", "--arm-file", str(arm_link), "--cpu-psi", str(psi), "--meminfo", str(mem), "--test-expected-uid", uid],
                 {"PHASE_B_LIVE_EXECUTION": "1"},
             )
             self.assertNotEqual(res.returncode, 0)
@@ -992,7 +985,7 @@ class TestKillSwitchCheck(unittest.TestCase):
             os.chmod(arm_exp, 0o640)
             res = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm_exp), "--hw-sentinel", str(hw), "--meminfo", str(mem), "--test-expected-uid", uid],
+                ["--mode=live", "--arm-file", str(arm_exp), "--cpu-psi", str(psi), "--meminfo", str(mem), "--test-expected-uid", uid],
                 {"PHASE_B_LIVE_EXECUTION": "1"},
             )
             self.assertNotEqual(res.returncode, 0)
@@ -1001,7 +994,7 @@ class TestKillSwitchCheck(unittest.TestCase):
             # 8. Missing meminfo -> DENIED.
             res = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(d / "no-meminfo"), "--test-expected-uid", uid],
+                ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(d / "no-meminfo"), "--test-expected-uid", uid],
                 {"PHASE_B_LIVE_EXECUTION": "1"},
             )
             self.assertNotEqual(res.returncode, 0)
@@ -1010,24 +1003,24 @@ class TestKillSwitchCheck(unittest.TestCase):
         uid = str(os.getuid())
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
-            arm, hw, mem = self._make_full_mock_arm(d)
+            arm, psi, mem = self._make_full_mock_arm(d)
 
             # Finding #1 regression: group-writable (0770) parent dir must be denied.
             os.chmod(d, 0o770)
             res_gw = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem), "--test-expected-uid", uid],
+                ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(mem), "--test-expected-uid", uid],
                 {"PHASE_B_LIVE_EXECUTION": "1"},
             )
             self.assertNotEqual(res_gw.returncode, 0)
             self.assertIn("g+w", res_gw.stderr)
             os.chmod(d, 0o700)
 
-            # Finding #4 regression: 0600 FIFOs for arm, hw-sentinel, and meminfo fail closed without hanging.
+            # 0600 FIFOs for arm, CPU PSI and meminfo fail closed without hanging.
             for label, flag_args in (
-                ("arm", lambda fifo: ["--arm-file", str(fifo), "--hw-sentinel", str(hw), "--meminfo", str(mem)]),
-                ("hw", lambda fifo: ["--arm-file", str(arm), "--hw-sentinel", str(fifo), "--meminfo", str(mem)]),
-                ("meminfo", lambda fifo: ["--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(fifo)]),
+                ("arm", lambda fifo: ["--arm-file", str(fifo), "--cpu-psi", str(psi), "--meminfo", str(mem)]),
+                ("psi", lambda fifo: ["--arm-file", str(arm), "--cpu-psi", str(fifo), "--meminfo", str(mem)]),
+                ("meminfo", lambda fifo: ["--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(fifo)]),
             ):
                 fifo = d / f"{label}.fifo"
                 os.mkfifo(fifo, 0o600)
@@ -1039,13 +1032,11 @@ class TestKillSwitchCheck(unittest.TestCase):
                 )
                 self.assertNotEqual(res_fifo.returncode, 0, f"FIFO should fail closed for {label}")
 
-            # Finding #5 regression: oversized hw-sentinel (>4096B with trailing =0) must be denied (no truncation).
-            hw_big = d / "hw-big"
-            hw_big.write_text("HW_SENTINEL_PRESENT=1\n" + ("# padding\n" * 500) + "HW_SENTINEL_PRESENT=0\n", encoding="utf-8")
-            os.chmod(hw_big, 0o640)
+            psi_big = d / "psi-big"
+            psi_big.write_text(psi.read_text() + " " * 65536)
             res_big = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw_big), "--meminfo", str(mem), "--test-expected-uid", uid],
+                ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi_big), "--meminfo", str(mem), "--test-expected-uid", uid],
                 {"PHASE_B_LIVE_EXECUTION": "1"},
             )
             self.assertNotEqual(res_big.returncode, 0)
@@ -1055,7 +1046,7 @@ class TestKillSwitchCheck(unittest.TestCase):
             mem_bytes.write_text("MemAvailable: 12000000 B\n", encoding="utf-8")
             res_unit = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem_bytes), "--test-expected-uid", uid],
+                ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(mem_bytes), "--test-expected-uid", uid],
                 {"PHASE_B_LIVE_EXECUTION": "1"},
             )
             self.assertNotEqual(res_unit.returncode, 0)
@@ -1064,7 +1055,7 @@ class TestKillSwitchCheck(unittest.TestCase):
             mem_dup.write_text("MemAvailable: 16777216 kB\nMemAvailable: 100 kB\n", encoding="utf-8")
             res_dup = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem_dup), "--test-expected-uid", uid],
+                ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(mem_dup), "--test-expected-uid", uid],
                 {"PHASE_B_LIVE_EXECUTION": "1"},
             )
             self.assertNotEqual(res_dup.returncode, 0)
@@ -1074,7 +1065,7 @@ class TestKillSwitchCheck(unittest.TestCase):
             mem_uni.write_text("MemAvailable: \u00b2 kB\n", encoding="utf-8")
             res_uni = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem_uni), "--test-expected-uid", uid],
+                ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(mem_uni), "--test-expected-uid", uid],
                 {"PHASE_B_LIVE_EXECUTION": "1"},
             )
             self.assertNotEqual(res_uni.returncode, 0)
@@ -1082,7 +1073,7 @@ class TestKillSwitchCheck(unittest.TestCase):
 
             res_uni_uid = run_script(
                 KILL_SWITCH_SCRIPT,
-                ["--mode=live", "--arm-file", str(arm), "--hw-sentinel", str(hw), "--meminfo", str(mem), "--test-expected-uid", "\u00b2"],
+                ["--mode=live", "--arm-file", str(arm), "--cpu-psi", str(psi), "--meminfo", str(mem), "--test-expected-uid", "\u00b2"],
                 {"PHASE_B_LIVE_EXECUTION": "1"},
             )
             self.assertNotEqual(res_uni_uid.returncode, 0)
@@ -1095,6 +1086,26 @@ class TestKillSwitchCheck(unittest.TestCase):
 
 
 class TestVncXvfbAndEntrypoint(unittest.TestCase):
+    def test_legacy_service_reports_only_completed_preflight_and_propagates_denials(self):
+        # Isolate both checks: no approvals, actual launchers or network.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            script = root / ENTRYPOINT_SCRIPT.name
+            shutil.copyfile(ENTRYPOINT_SCRIPT, script)
+            for name, body in (
+                (PROXY_GUARD_SCRIPT.name, 'exit "${TEST_PROXY_RC:-0}"'),
+                (KILL_SWITCH_SCRIPT.name, '[ "$1" = --mode=live ] || exit 99\nexit "${TEST_MASTER_RC:-0}"'),
+            ):
+                path = root / name
+                path.write_text("#!/bin/sh\n" + body + "\n")
+                path.chmod(0o700)
+            for env, rc in (({}, 0), ({"TEST_PROXY_RC": "13"}, 13), ({"TEST_MASTER_RC": "10"}, 10)):
+                result = run_script(script, ["--preflight-only"], env)
+                self.assertEqual(result.returncode, rc, result.stderr)
+                self.assertEqual("PREFLIGHT OK" in result.stdout, rc == 0)
+            self.assertNotEqual(run_script(script, []).returncode, 0)
+            self.assertNotEqual(run_script(script, ["--dry-run", "--preflight-only"]).returncode, 0)
+
     def test_vnc_helper_dry_run_enforces_loopback_and_0600_passwd(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)

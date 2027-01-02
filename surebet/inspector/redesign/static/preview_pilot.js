@@ -17,6 +17,58 @@ export const DEFAULT_KEEPALIVE_INTERVAL_SEC = 1200;
 export const DEFAULT_KEEPALIVE_STAGGER_SEC = 25;
 export const DEFAULT_RELOGIN_COOLDOWN_SEC = 1200;
 
+export const PILOT_POLICY_LEGACY_V1 = "legacy_micro/v1";
+export const PILOT_POLICY_V2 = "pilot_policy/v2";
+export const PILOT_POLICY_V2_LIMITS = Object.freeze({
+  maxTotalStakeEur: 25,
+  maxLegStakeEur: 24,
+  dailyTicketsPerBook: 3,
+  minRoiPct: 1,
+  minRoiBp: 100,
+  maxLossPerAttemptEur: 25,
+  dailyTurnoverCapEur: 1000,
+  minConfidencePct: 60,
+  activeHoursStartLocal: "08:00",
+  activeHoursCutoffMaxLocal: "01:30",
+  activeHoursLabelSk: "08:00–plávajúci koniec do 01:30",
+});
+export const PILOT_POLICY_V2_RISK_NOTE_SK =
+  "Riziko neoverených pravidiel vyhodnotenia: pravidlá vyhodnotenia nie sú plne overené a môžu sa medzi stávkovkami líšiť. Známe nekompatibilné páry zostávajú zablokované.";
+
+const PILOT_POLICY_SPECS = Object.freeze({
+  [PILOT_POLICY_LEGACY_V1]: Object.freeze({
+    id: PILOT_POLICY_LEGACY_V1,
+    labelSk: "Legacy mikro v1",
+    shortLabelSk: "Legacy v1",
+    isV2: false,
+    isLegacy: true,
+    known: true,
+    unknown: false,
+    bounds: null,
+    riskNoteSk: null,
+  }),
+  [PILOT_POLICY_V2]: Object.freeze({
+    id: PILOT_POLICY_V2,
+    labelSk: "Pilot v2",
+    shortLabelSk: "Pilot v2",
+    isV2: true,
+    isLegacy: false,
+    known: true,
+    unknown: false,
+    bounds: Object.freeze([
+      Object.freeze({ key: "max_total", labelSk: "Max vklad spolu", valueSk: "25 € spolu" }),
+      Object.freeze({ key: "max_leg", labelSk: "Max na nohu", valueSk: "24 € na nohu" }),
+      Object.freeze({ key: "daily_per_book", labelSk: "Denný limit", valueSk: "3 tikety na stávkovku denne" }),
+      Object.freeze({ key: "min_roi", labelSk: "Min. čisté ROI", valueSk: "1 % ROI" }),
+      Object.freeze({ key: "max_loss", labelSk: "Max strata na pokus", valueSk: "25 € strata/pokus" }),
+      Object.freeze({ key: "daily_cap", labelSk: "Denný limit straty", valueSk: "1000 €/deň" }),
+      Object.freeze({ key: "min_confidence", labelSk: "Min. dôvera", valueSk: "60 % dôvera" }),
+      Object.freeze({ key: "active_hours", labelSk: "Aktívne hodiny", valueSk: PILOT_POLICY_V2_LIMITS.activeHoursLabelSk }),
+    ]),
+    riskNoteSk: PILOT_POLICY_V2_RISK_NOTE_SK,
+  }),
+});
+
 export const PILOT_ENDPOINTS = Object.freeze({
   status: "/api/pilot/status",
   config: "/api/pilot/config",
@@ -45,7 +97,8 @@ const VNC_LOOPBACK_RE = /^vnc:\/\/(127\.0\.0\.1|localhost)(?::([1-9][0-9]{0,4}))
 
 const BLOCKER_LABELS_SK = Object.freeze({
   master_env_disabled: "Živý režim je uzamknutý konfiguráciou servera (master env vypnuté).",
-  exec_broker_live_disabled: "Izolovaný exec-broker má PHASE_B_LIVE_EXECUTION=0 — najprv odomkni exec-broker (Test DRY-RUN funguje).",
+  exec_broker_live_disabled: "Exec broker nepotvrdil pripravenosť na LIVE. Skontroluj režim, zdroje, náklady a overenie tiketov.",
+  insufficient_live_books: "Pre LIVE zatiaľ nie je pripravená žiadna dvojica kancelárií.",
   exec_broker_unavailable: "Izolovaný exec-broker (surebet-exec) momentálne nebeží.",
   browser_close_unconfirmed: "Ukončenie prehliadača nie je potvrdené.",
   halted: "Mikro-pilot je zastavený bezpečnostným spínačom — najprv potvrď zastavenie.",
@@ -59,6 +112,7 @@ const BLOCKER_LABELS_SK = Object.freeze({
   execution_in_progress: "Prebieha pokus alebo kontrola relácie. Počkaj na dokončenie.",
   vnc_login_active: "Prebieha VNC prihlásenie — najprv ho dokonči tlačidlom „Hotovo / Skontrolovať“.",
   daily_limit_reached: "Denný limit arbitráží bol vyčerpaný.",
+  unknown_pilot_policy: "Politika pilota nie je rozpoznaná. Obnov stav alebo zvoľ podporovanú politiku.",
 });
 
 const SKIP_REASON_LABELS_SK = Object.freeze({
@@ -999,6 +1053,7 @@ export function deriveAutomationNotice(raw) {
 
 export function deriveConfigFeedback(patch, okMessage, status, statusError = null) {
   const current = {
+    pilot_policy: status?.pilotPolicy?.id,
     live_enabled: status?.liveEnabled,
     dry_run: status?.dryRun,
     acknowledge_halt: status?.mode?.code === "off",
@@ -1403,6 +1458,76 @@ export function buildKeepaliveFeedback(payload, targetBookmaker = null) {
   };
 }
 
+export function normalizePilotPolicy(raw) {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ...PILOT_POLICY_SPECS[PILOT_POLICY_LEGACY_V1], explicit: false };
+  }
+  let rawId = "__invalid__";
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return { ...PILOT_POLICY_SPECS[PILOT_POLICY_LEGACY_V1], explicit: false };
+    rawId = trimmed;
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const key of ["id", "policy", "schema", "version", "code"]) {
+      const val = raw[key];
+      if (typeof val === "string" && val.trim()) {
+        rawId = val.trim();
+        break;
+      }
+    }
+  }
+  if (Object.hasOwn(PILOT_POLICY_SPECS, rawId)) {
+    return { ...PILOT_POLICY_SPECS[rawId], explicit: true };
+  }
+  return {
+    id: "unknown",
+    labelSk: "Neznáma politika",
+    shortLabelSk: "Neznáma",
+    isV2: false,
+    isLegacy: false,
+    known: false,
+    unknown: true,
+    explicit: true,
+    bounds: null,
+    riskNoteSk: null,
+  };
+}
+
+export function evaluatePolicySwitchGate(statusModel, targetPolicyId) {
+  if (!Object.hasOwn(PILOT_POLICY_SPECS, targetPolicyId)) {
+    return { allowed: false, alreadyActive: false, reasonSk: "Nepodporovaná politika pilota." };
+  }
+  if (!statusModel || typeof statusModel !== "object") {
+    return { allowed: false, alreadyActive: false, reasonSk: "Stav mikro-pilota ešte nie je načítaný." };
+  }
+  if (statusModel.liveEnabled || statusModel.mode?.isLive || statusModel.mode?.code === "live") {
+    return { allowed: false, alreadyActive: false, reasonSk: "Politiku pilota možno meniť len mimo režimu LIVE." };
+  }
+  if (statusModel.pilotPolicy?.known && statusModel.pilotPolicy.id === targetPolicyId) {
+    return { allowed: false, alreadyActive: true, reasonSk: "" };
+  }
+  return { allowed: true, alreadyActive: false, reasonSk: "" };
+}
+
+function withinV2LivePolicyCaps(policy) {
+  const bounded = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)
+    || !policy.books || typeof policy.books !== "object" || Array.isArray(policy.books)) {
+    return false;
+  }
+  if (!bounded(policy.min_roi_bp, PILOT_POLICY_V2_LIMITS.minRoiBp, 10000)
+    || !bounded(policy.global_eur, 0, PILOT_POLICY_V2_LIMITS.dailyTurnoverCapEur)) {
+    return false;
+  }
+  return Object.values(policy.books).every((row) => (
+    row && typeof row === "object" && !Array.isArray(row)
+    && typeof row.enabled === "boolean"
+    && bounded(row.daily, 1, PILOT_POLICY_V2_LIMITS.dailyTicketsPerBook)
+    && bounded(row.max_eur, 2, PILOT_POLICY_V2_LIMITS.maxTotalStakeEur)
+    && bounded(row.exposure_eur, 0, PILOT_POLICY_V2_LIMITS.dailyTurnoverCapEur)
+  ));
+}
+
 // Mirror execution/live_policy.py validation before displaying or confirming LIVE.
 function validLivePolicy(policy, liveBooks) {
   const bounded = (n, min, max) => Number.isInteger(n) && n >= min && n <= max;
@@ -1572,6 +1697,7 @@ export function normalizePilotStatus(raw) {
   const lastSkip = normalizeSkip(data.last_skip) || recentSkips[0] || null;
 
   const warmPool = normalizeWarmPoolStatus(data.warm_pool, sessionBooks);
+  const pilotPolicy = normalizePilotPolicy(data.pilot_policy);
 
   return {
     mode,
@@ -1582,7 +1708,12 @@ export function normalizePilotStatus(raw) {
     todayCount,
     todayDryRunCount,
     sessionBooks, skBooks, liveBooks, autoReloginBooks, bookLabels, incompletePolicy,
+    pilotPolicy,
     livePolicy: data.live_policy, enabledBooks,
+    ticketsToday: Object.fromEntries(liveBooks.flatMap(book => {
+      const count = data.pilot_tickets_today?.[book];
+      return Number.isSafeInteger(count) && count >= 0 ? [[book, count]] : [];
+    })),
     legRoles: data.leg_roles || {},
     dailyLimit,
     maxStakeEur,
@@ -1602,6 +1733,7 @@ export function normalizePilotStatus(raw) {
     execBrokerLiveAllowed: data.exec_broker_live_allowed === true,
     canEnableLive,
     enableLiveBlockers,
+    pilotLivePairs: Array.isArray(data.pilot_live_pairs) ? data.pilot_live_pairs : [],
     vncActiveBookmaker,
     sessions,
     lastSkip,
@@ -1627,8 +1759,19 @@ export function evaluateLiveToggleGate(statusModel) {
   if (statusModel.mode?.isHalted) addBlocker("halted");
   if (statusModel.masterEnvLiveAllowed !== true) addBlocker("master_env_disabled");
   if (statusModel.incompletePolicy) addBlocker("incomplete_policy");
+  if (statusModel.pilotPolicy?.unknown) addBlocker("unknown_pilot_policy");
   const enabled = statusModel.enabledBooks || PILOT_BOOKS;
-  for (const bk of enabled) {
+  const v2 = statusModel.pilotPolicy?.isV2;
+  const readyPair = v2 && statusModel.pilotLivePairs?.find(pair =>
+    Array.isArray(pair) && pair.length === 2 && pair[0] !== pair[1] && pair.every(b => {
+      const session = statusModel.sessions?.[b];
+      return enabled.includes(b) && session?.loggedIn && !session.accessStopped
+        && !session.manualVncRequired && !session.sessionStale;
+    }));
+  if (v2 && (!readyPair || statusModel.canEnableLive !== true || !statusModel.execBrokerLiveAllowed)) {
+    addBlocker("insufficient_live_books");
+  }
+  for (const bk of readyPair || enabled) {
     if (statusModel.sessions?.[bk]?.manualVncRequired) addBlocker(`session_${bk}_manual_vnc_required`);
     if (!statusModel.sessions?.[bk]?.loggedIn) addBlocker(`session_${bk}_not_logged_in`);
     if (statusModel.sessions?.[bk]?.sessionStale) addBlocker(`session_${bk}_stale`);
@@ -1652,6 +1795,8 @@ export function evaluateLiveToggleGate(statusModel) {
       reasonSk = BLOCKER_LABELS_SK.vnc_login_active;
     } else if (statusModel.incompletePolicy) {
       reasonSk = "Chýbajú úplné limity SK stávkoviek. Obnov stav.";
+    } else if (statusModel.pilotPolicy?.unknown) {
+      reasonSk = BLOCKER_LABELS_SK.unknown_pilot_policy;
     } else if (manualVncBooks.length) {
       reasonSk = `${names(manualVncBooks)}: vyžaduje sa ručná kontrola cez VNC.`;
     } else if (missingBooks.length) {
@@ -1672,7 +1817,18 @@ export function evaluateLiveToggleGate(statusModel) {
 }
 
 export function buildLiveConfirmSummary(statusModel) {
+  if (statusModel?.pilotPolicy?.unknown) return "Politika pilota nie je rozpoznaná. Obnov stav.";
   if (statusModel?.incompletePolicy) return "Limity LIVE nie sú úplné. Obnov stav.";
+  if (statusModel?.pilotPolicy?.isV2) {
+    const p = statusModel.livePolicy;
+    const books = p && p.books && typeof p.books === "object"
+      ? (statusModel.skBooks || Object.keys(p.books))
+        .filter((b) => p.books?.[b]?.enabled)
+        .map((b) => bookLabel(statusModel, b))
+      : [];
+    const booksPart = books.length ? ` · účty: ${books.join(", ")}` : "";
+    return `Politika v2 · 25 € spolu · 24 € na nohu · 3 tikety na stávkovku denne · 1 % ROI · 25 € strata/pokus · 1000 €/deň · 60 % dôvera · ${PILOT_POLICY_V2_LIMITS.activeHoursLabelSk}${booksPart} · okamžitý STOP pri chybe`;
+  }
   if (statusModel?.livePolicy) {
     const p = statusModel.livePolicy;
     const books = statusModel.skBooks || Object.keys(p.books);
@@ -2158,7 +2314,8 @@ export function createPilotController({
 
   function invalidateStaleConfirmation() {
     if (confirmModal?.kind !== "live-on") return;
-    if (status?.liveEnabled || !liveGate().allowed || confirmModal.summary !== buildLiveConfirmSummary(status)) {
+    const curPolicyId = status?.pilotPolicy?.id || PILOT_POLICY_LEGACY_V1;
+    if (status?.liveEnabled || !liveGate().allowed || confirmModal.policyId !== curPolicyId || confirmModal.summary !== buildLiveConfirmSummary(status)) {
       confirmModal = null;
       syncOverlays({ detail: false, confirm: true, lightbox: false });
     }
@@ -2667,11 +2824,15 @@ export function createPilotController({
       notify();
       return;
     }
+    const isV2 = Boolean(status.pilotPolicy?.isV2);
     confirmModal = {
       kind: "live-on",
+      policyId: status.pilotPolicy?.id || PILOT_POLICY_LEGACY_V1,
       title: "Aktivovať živý mikro-pilot?",
       summary: buildLiveConfirmSummary(status),
-      note: "Aktiváciou povolíš automatické podávanie schválených 2-nohových arbitráží v rámci zobrazených limitov. Kedykoľvek ho zastavíš jedným klikom na NÚDZOVÝ STOP.",
+      note: isV2
+        ? `Aktiváciou povolíš automatické podávanie schválených 2-nohových arbitráží v rámci zobrazených limitov. ${PILOT_POLICY_V2_RISK_NOTE_SK} Kedykoľvek ho zastavíš jedným klikom na NÚDZOVÝ STOP.`
+        : "Aktiváciou povolíš automatické podávanie schválených 2-nohových arbitráží v rámci zobrazených limitov. Kedykoľvek ho zastavíš jedným klikom na NÚDZOVÝ STOP.",
       confirmLabel: "Aktivovať živý pilot (ON)",
       confirmCls: "primary",
     };
@@ -2681,6 +2842,9 @@ export function createPilotController({
   async function updatePilotConfig(patch, okMessage, actionKey = "config") {
     if (!isUnlocked() || busyAction) return;
     if ((!status || statusError) && !(actionKey === "live-toggle" && patch.live_enabled === false)) return;
+    const prevMode = status?.mode?.code;
+    const prevLive = Boolean(status?.liveEnabled);
+    const prevPolicyId = status?.pilotPolicy?.id;
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
     abortPendingStatusRefresh();
@@ -2696,10 +2860,18 @@ export function createPilotController({
         await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
-      feedback = deriveConfigFeedback(patch, okMessage, status, statusError);
+      const policyModeOk = actionKey !== "pilot-policy"
+        || (!status?.liveEnabled && !prevLive && status?.mode?.code === prevMode);
+      if (actionKey === "pilot-policy" && !statusError && status?.pilotPolicy?.id !== prevPolicyId) {
+        draft = null;
+        policyMessage = "";
+      }
+      feedback = deriveConfigFeedback(patch, okMessage, status, statusError || !policyModeOk);
     } catch (err) {
       if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
-      feedback = { tone: "bad", text: `Zmena nastavenia zlyhala: ${err?.message || "chyba"}` };
+      feedback = actionKey === "pilot-policy" && err?.status === 409
+        ? { tone: "warn", text: "Zmena politiky pilota nie je teraz povolená (LIVE musí byť vypnutý a automat voľný)." }
+        : { tone: "bad", text: `Zmena nastavenia zlyhala: ${err?.message || "chyba"}` };
     } finally {
       if (localGen === gen && isUnlocked()) {
         if (busyAction === actionKey) busyAction = null;
@@ -2786,6 +2958,25 @@ export function createPilotController({
         ? "Aktívne hodiny (08:00–~00:00) boli zapnuté. Rozbehnutý pokus sa vždy bezpečne dokončí."
         : "Aktívne hodiny boli vypnuté (povolený režim 24/7).",
       "active-hours",
+    );
+  }
+
+  async function selectPilotPolicy(targetPolicyId) {
+    if (!isUnlocked() || busyAction || !status || statusError) return;
+    const gate = evaluatePolicySwitchGate(status, targetPolicyId);
+    if (!gate.allowed) {
+      if (!gate.alreadyActive && gate.reasonSk) {
+        feedback = { tone: "warn", text: gate.reasonSk };
+        notify();
+      }
+      return;
+    }
+    await updatePilotConfig(
+      { pilot_policy: targetPolicyId },
+      targetPolicyId === PILOT_POLICY_V2
+        ? "Politika pilota bola prepnutá na Pilot v2. Režim pilota sa nezmenil."
+        : "Politika pilota bola prepnutá na Legacy mikro v1. Režim pilota sa nezmenil.",
+      "pilot-policy",
     );
   }
 
@@ -3859,7 +4050,12 @@ export function createPilotController({
   }
 
   async function saveLimits() {
-    if (saving || !draft || !status || status.incompletePolicy || status.liveEnabled || statusError) return;
+    if (saving || !draft || !status || status.incompletePolicy || status.pilotPolicy?.unknown || status.liveEnabled || statusError) return;
+    if (status.pilotPolicy?.isV2 && !withinV2LivePolicyCaps(draft)) {
+      policyMessage = "Hodnoty nesmú prekročiť stropy politiky v2 (max 3/deň, 25 € spolu, 1000 €/deň, min. 1 % ROI).";
+      notify();
+      return;
+    }
     const epoch = gen;
     saving = true;
     notify();
@@ -3878,27 +4074,46 @@ export function createPilotController({
   }
 
   function renderLimits(st) {
+    if (st.pilotPolicy?.unknown) {
+      return h('section',{class:'p-pl-controls45','data-policy':'live'},
+        h('h3','LIVE · stávkovky a limity'), h('p',{role:'alert'},BLOCKER_LABELS_SK.unknown_pilot_policy));
+    }
+    const isV2 = Boolean(st.pilotPolicy?.isV2);
     if (st.incompletePolicy) {
       return h('section',{class:'p-pl-controls45','data-policy':'live'},
         h('h3','LIVE · stávkovky a limity'), h('p',{role:'alert'},buildLiveConfirmSummary(st)),
         ...st.skBooks.map(book => h('div',{'data-policy-book':book,'aria-disabled':'true'},bookLabel(st, book))));
     }
-    if (!st.livePolicy) return h('p', {class:'muted'}, 'Limity nie sú dostupné.');
+    if (!st.livePolicy) {
+      if (isV2) {
+        return h('section',{class:'p-pl-controls45','data-policy':'live'},
+          h('h3','LIVE · stávkovky a limity'),
+          h('p','Aktívna politika Pilot v2: horné stropy (25 € spolu, 24 € na nohu, 3 tikety na stávkovku denne, 1 % ROI, 25 € strata/pokus, 1000 €/deň, 60 % dôvera) nemožno navýšiť.'),
+          h('p',{class:'muted'},'Podrobné nastavenie pre jednotlivé stávkovky nie je dostupné.'));
+      }
+      return h('p', {class:'muted'}, 'Limity nie sú dostupné.');
+    }
     const policy = draft || structuredClone(st.livePolicy);
     function change(target,key,value) { target[key] = value; draft = policy; policyMessage = ''; }
     function field(target,key,label,min,max,scale=1) {
       return h('label',label,h('input',{type:'number',min,max,step:1/scale,required:true,
         value:target[key]/scale,oninput:e=>change(target,key,Math.round(e.target.valueAsNumber*scale))}));
     }
+    const maxGlobal = isV2 ? PILOT_POLICY_V2_LIMITS.dailyTurnoverCapEur : 10000;
+    const maxDaily = isV2 ? PILOT_POLICY_V2_LIMITS.dailyTicketsPerBook : 100;
+    const maxTotal = isV2 ? PILOT_POLICY_V2_LIMITS.maxTotalStakeEur : 45;
+    const maxExposure = isV2 ? PILOT_POLICY_V2_LIMITS.dailyTurnoverCapEur : 4500;
     return h('section',{class:'p-pl-controls45','data-policy':'live'},
       h('h3','LIVE · stávkovky a limity'),
-      h('p','Predvoľba zmení denné počty a spoločný vklad. Pre dvojicu platí nižší limit. Uloženie nezapína LIVE.'),
+      h('p', isV2
+        ? 'Aktívna politika Pilot v2: horné stropy (3 tikety na stávkovku denne, 25 € spolu, 24 € na nohu, 1000 €/deň, min. 1 % ROI) nemožno navýšiť. Uloženie nezapína LIVE.'
+        : 'Predvoľba zmení denné počty a spoločný vklad. Pre dvojicu platí nižší limit. Uloženie nezapína LIVE.'),
       h('form',{onsubmit:e=>{e.preventDefault(); saveLimits();}},h('fieldset',{disabled:saving || st.liveEnabled || !!statusError},
-        ...[[5,25],[8,30],[10,35],[15,45]].map(([daily,max_eur],i)=>h('button',{type:'button',onclick:()=>{
+        ...(isV2 ? [] : [[5,25],[8,30],[10,35],[15,45]].map(([daily,max_eur],i)=>h('button',{type:'button',onclick:()=>{
           for (const row of Object.values(policy.books)) Object.assign(row,{daily,max_eur});
           draft=policy; policyMessage=''; notify();
-        }},`Týždeň ${i+1} · ${daily} / ${max_eur} €`)),
-        h('div',{},field(policy,'min_roi_bp','Min. ROI %',1,100,100),field(policy,'global_eur','Celková expozícia €',0,10000)),
+        }},`Týždeň ${i+1} · ${daily} / ${max_eur} €`))),
+        h('div',{},field(policy,'min_roi_bp','Min. ROI %',1,100,100),field(policy,'global_eur','Celková expozícia €',0,maxGlobal)),
         ...st.skBooks.map(book => {
           const row = policy.books?.[book];
           const label = bookLabel(st, book);
@@ -3908,7 +4123,8 @@ export function createPilotController({
           return h('div',{'data-policy-book':book},
             h('label',h('input',{type:'checkbox',checked:row.enabled,onchange:e=>change(row,'enabled',e.target.checked)}),label,
               st.legRoles[book] === 'LEG2_ONLY' ? h('span',{class:'pill warn'},'Iba 2. noha') : null),
-            field(row,'daily','Denne',1,100), field(row,'max_eur','Spolu €',2,45),field(row,'exposure_eur','Expozícia €',0,4500));
+            isV2 ? h('span',{class:'muted'},`Dnes: ${st.ticketsToday[book] ?? '–'} / ${st.livePolicy.books[book].daily}`) : null,
+            field(row,'daily','Denne',1,maxDaily), field(row,'max_eur','Spolu €',2,maxTotal),field(row,'exposure_eur','Expozícia €',0,maxExposure));
         }),
         h('button',{type:'submit',class:'btn primary'},'Uložiť limity'),h('button',{type:'button',onclick:()=>{draft=null; policyMessage=''; notify();}},'Zahodiť zmeny'))),
       h('p',{role:'status'},policyMessage));
@@ -3926,9 +4142,10 @@ export function createPilotController({
     const gate = loading && !status
       ? { allowed: false, reasonSk: "Načítavam stav mikro-pilota…", blockers: ["loading"] }
       : liveGate();
+    const policy = st.pilotPolicy || normalizePilotPolicy(null);
     const liveSwitchDisabled = Boolean(busyAction) || (!st.liveEnabled && !gate.allowed);
     const dryRunSwitchDisabled = Boolean(busyAction) || !verified || Boolean(mode.isHalted);
-    const limitReached = !st.livePolicy && !mode.isDryRun && st.todayCount >= st.dailyLimit;
+    const limitReached = !st.livePolicy && !policy.isV2 && !mode.isDryRun && st.todayCount >= st.dailyLimit;
     const maxStakeStr = Number.isInteger(st.maxStakeEur) ? String(st.maxStakeEur) : st.maxStakeEur.toFixed(2).replace(".", ",");
     const sectionStateCls = mode.isLive ? "is-live" : mode.isHalted ? "is-halted" : "";
 
@@ -3969,13 +4186,16 @@ export function createPilotController({
     const activeHoursEnabled = st.activeHoursEnabled !== false;
     const ah = st.activeHours || { enabled: activeHoursEnabled, inWindow: null, windowLabel: null };
     const activeHoursSleep = Boolean(activeHoursEnabled && ah.inWindow === false);
-    const activeHoursWindowText = ah.windowLabel || "08:00 – ~00:00";
+    const activeHoursWindowText = ah.windowLabel || (policy.isV2 ? PILOT_POLICY_V2_LIMITS.activeHoursLabelSk : "08:00 – ~00:00");
+    const activeHoursCheckboxLabel = policy.isV2
+      ? `Aktívne hodiny (${PILOT_POLICY_V2_LIMITS.activeHoursLabelSk})`
+      : "Aktívne hodiny (08:00–~00:00)";
     const activeHoursCheckbox = h("input", {
       type: "checkbox",
       id: "p-pl-active-hours",
       "data-pilot-control": "active-hours",
       checked: activeHoursEnabled,
-      disabled: Boolean(busyAction) || !verified,
+      disabled: policy.isV2 || Boolean(busyAction) || !verified,
       onchange: (e) => toggleActiveHours(Boolean(e.target.checked)),
     });
     activeHoursCheckbox.checked = Boolean(activeHoursEnabled);
@@ -3990,7 +4210,7 @@ export function createPilotController({
         title: "Povolí vstup nových príležitostí len v dennom okne Europe/Bratislava (08:00 až denný koniec 23:30–01:30). Už rozbehnutý pokus (Leg 1 → Leg 2 / storno) sa nikdy nepreruší.",
       },
         activeHoursCheckbox,
-        h("span", "Aktívne hodiny (08:00–~00:00)")),
+        h("span", activeHoursCheckboxLabel)),
       h("div", { class: "p-pl-pills" },
         h("span", {
           class: `p-pl-metric-pill ${!activeHoursEnabled ? "is-muted" : ""}`.trim(),
@@ -4021,6 +4241,73 @@ export function createPilotController({
         : warmPoolDisp.tone === "bad"
           ? "bad"
           : "";
+
+    const policySwitchLocked = Boolean(busyAction) || !verified || st.liveEnabled || mode.isLive;
+    const policyHintText = (st.liveEnabled || mode.isLive)
+      ? "Zmenu politiky možno vykonať len pri vypnutom LIVE."
+      : "Prepnutie politiky nemení režim (OFF / DRY-RUN / LIVE).";
+    const policyRow = h("div", {
+      class: "p-pl-policy-block",
+      "data-pilot-policy-panel": policy.id,
+      "data-pilot-policy-known": String(policy.known),
+    },
+      h("div", { class: "p-pl-policy-head" },
+        h("div", { class: "p-pl-policy-label-wrap" },
+          h("span", { class: "p-pl-policy-label" }, "Politika pilota"),
+          h("span", { class: "p-pl-policy-hint", "data-pilot-policy-hint": "true" }, policyHintText)),
+        h("div", {
+          class: "p-pl-policy-seg",
+          role: "group",
+          "aria-label": "Výber politiky pilota",
+          "data-pilot-policy-selector": "true",
+        },
+          ...[PILOT_POLICY_LEGACY_V1, PILOT_POLICY_V2].map((policyId) => {
+            const spec = PILOT_POLICY_SPECS[policyId];
+            const isSelected = policy.known && policy.id === policyId;
+            return h("button", {
+              type: "button",
+              class: `p-pl-policy-opt ${isSelected ? "is-active" : ""}`.trim(),
+              "data-pilot-policy-option": policyId,
+              "aria-pressed": String(isSelected),
+              disabled: policySwitchLocked,
+              onclick: () => selectPilotPolicy(policyId),
+            }, spec.labelSk);
+          }))),
+      policy.unknown
+        ? h("div", {
+          class: "p-pl-policy-risk is-unknown",
+          role: "alert",
+          "data-pilot-policy-unknown": "true",
+        },
+          ico("warn", { size: 15 }),
+          h("span", BLOCKER_LABELS_SK.unknown_pilot_policy))
+        : null,
+      policy.isV2
+        ? h("div", {
+          class: "p-pl-policy-v2-box",
+          "data-pilot-policy-v2-bounds": "true",
+        },
+          h("div", { class: "p-pl-policy-grid" },
+            ...policy.bounds.map((item) => h("div", {
+              class: "p-pl-policy-cell",
+              "data-policy-bound": item.key,
+            },
+              h("span", { class: "p-pl-policy-cell-lbl" }, item.labelSk),
+              h("strong", { class: "p-pl-policy-cell-val" }, item.valueSk)))),
+          h("div", {
+            class: "p-pl-policy-risk",
+            role: "note",
+            "data-pilot-policy-risk": "unverified-rules",
+          },
+            ico("warn", { size: 15 }),
+            h("span", policy.riskNoteSk)))
+        : null);
+
+    const maxStakePillText = policy.unknown
+      ? "Politika pilota: neoverená"
+      : policy.isV2
+        ? "Strop v2: 25 € spolu · 24 € na nohu"
+        : (st.livePolicy || st.incompletePolicy ? buildLiveConfirmSummary(st) : `Max vklad: ${maxStakeStr} €`);
 
     const controlStrip = h("div", { class: "p-pl-control-strip" },
       h("div", { class: "p-pl-switch-row" },
@@ -4060,6 +4347,7 @@ export function createPilotController({
               ico("warn", { size: 14 }),
               gate.reasonSk)
             : null)),
+      policyRow,
       h("div", { class: "p-pl-metrics-row" },
         h("div", { class: "p-pl-pills" },
           h("span", {
@@ -4067,11 +4355,11 @@ export function createPilotController({
             "data-pilot-metric": "daily",
           }, ...(mode.isDryRun
             ? ["Dnes: ", h("strong", String(st.todayDryRunCount)), " (bez limitu v DRY-RUN)"]
-            : ["Dnes: ", h("strong", st.livePolicy ? String(st.todayCount) : `${st.todayCount} / ${st.dailyLimit}`), " arbitráží"])),
+            : ["Dnes: ", h("strong", (st.livePolicy || policy.isV2) ? String(st.todayCount) : `${st.todayCount} / ${st.dailyLimit}`), " arbitráží"])),
           h("span", {
             class: "p-pl-metric-pill",
             "data-pilot-metric": "max-stake",
-          }, st.livePolicy || st.incompletePolicy ? buildLiveConfirmSummary(st) : `Max vklad: ${maxStakeStr} €`),
+          }, maxStakePillText),
           h("span", {
             class: `p-pl-metric-pill p-pl-warm-pill ${warmPoolToneCls} ${warmPoolDisp.state === "warming" ? "is-warming" : ""}`.trim(),
             "data-pilot-metric": "warm-pool",

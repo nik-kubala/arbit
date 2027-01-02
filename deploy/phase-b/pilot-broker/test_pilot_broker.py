@@ -287,7 +287,7 @@ class TestFinancialPreflight(unittest.TestCase):
                 self.denied("approval_invalid", plan=plan)
 
     def test_exact_metrics_never_round_up_or_default(self):
-        self.mem.write_text("MemAvailable: 12582911 kB\n")
+        self.mem.write_text("MemAvailable: 9437183 kB\n")
         self.denied("ram_insufficient")
         for text in ("", "MemAvailable: 12582912 B\n", "MemAvailable: 12582912 kB\n" * 2):
             self.mem.write_text(text)
@@ -356,7 +356,7 @@ class TestMasterStop(unittest.TestCase):
         path = root / "synthetic-label"
         result = subprocess.run(
             ["bash", BROKER_DIR.parent / "bin/phase-b-kill-switch-check.sh", "--mode=status",
-             "--arm-file", path, "--hw-sentinel", path, "--meminfo", path],
+             "--arm-file", path, "--cpu-psi", path, "--meminfo", path],
             env={"PATH": os.defpath, "PHASE_B_PYTHON": sys.executable}, capture_output=True, timeout=5,
         )
         self.assertEqual(result.returncode, 0)
@@ -365,10 +365,9 @@ class TestMasterStop(unittest.TestCase):
 
     def test_no_optional_expiry_sentinel_waiver_or_ambiguous_live_env(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        arm, hw, mem = (root / name for name in ("arm", "hw", "mem"))
+        arm, psi, mem = (root / name for name in ("arm", "psi", "mem"))
         mem.write_text("MemAvailable: 12582912 kB\n")
-        hw.write_text("HW_SENTINEL_PRESENT=1\n")
-        hw.chmod(0o600)
+        psi.write_text("some avg10=1.00 avg60=0.00 avg300=0.00 total=1\n")
         header = "PHASE_B_ARMED=1\nARMED_BY=synthetic-label\nARMED_REASON=offline\n"
         expiry = f"EXPIRES_AT_EPOCH={int(time.time()) + 60}\n"
         for extra, env in (("", {}), (expiry, {"PHASE_B_KILL_SWITCH": "1"}),
@@ -380,7 +379,7 @@ class TestMasterStop(unittest.TestCase):
                 arm.chmod(0o600)
                 result = subprocess.run(
                     ["bash", BROKER_DIR.parent / "bin/phase-b-kill-switch-check.sh", "--mode=live",
-                     "--arm-file", arm, "--hw-sentinel", hw, "--meminfo", mem,
+                     "--arm-file", arm, "--cpu-psi", psi, "--meminfo", mem,
                      "--test-expected-uid", str(os.getuid())],
                     env={"PATH": os.defpath, "PHASE_B_PYTHON": sys.executable,
                          "PHASE_B_LIVE_EXECUTION": "1"} | env,

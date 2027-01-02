@@ -670,6 +670,56 @@ class FortunaChromiumTests(unittest.TestCase):
 
         return FortunaSKAdapter(ActiveCdpPageDriver(Client(), session_id='offline'))
 
+    def test_sticky_footer_over_stake_may_scroll_once_but_never_receive_an_input(self):
+        from .fortuna import _dismiss_context
+
+        self.page.set_viewport_size({"width": 1280, "height": 800})
+        for driver in ("cdp", "playwright"):
+            for case in ("scrollable", "still_covered", "dialog", "fixed", "outside_slip", "submit", "replaced"):
+                with self.subTest(driver=driver, case=case):
+                    target = "betslip-submit" if case == "submit" else "betslip-payin-input"
+                    section = 'role="dialog"' if case == "dialog" else ""
+                    pos = "fixed" if case == "fixed" else "sticky"
+                    layout = 'style="position:fixed;inset:0;overflow:clip"' if case == "still_covered" else ""
+                    self.page.set_content(f"""
+                        <style>body{{margin:0}} input,button{{box-sizing:border-box;display:block;width:220px;
+                          height:40px}} button{{height:100px}} </style>
+                        <div class="betslip-container-root" {layout}><div class="betslip">
+                        <div style="height:702px"></div><input data-test="{target}">
+                        <div style="height:900px"></div>
+                        {'</div></div>' if case == 'outside_slip' else ''}
+                        <div {section} style="position:{pos};bottom:0"><button>Cover</button></div>
+                        {'' if case == 'outside_slip' else '</div></div>'}
+                        <script>window.scrollTo(0,0);window.presses=0;
+                        document.onmousedown=()=>window.presses++;</script>""")
+                    adapter = self._cdp_adapter() if driver == "cdp" else self.adapter
+                    field, = adapter._driver.query_all(f'input[data-test="{target}"]')
+                    if case == "replaced":
+                        self.page.evaluate("""() => {
+                            const input = document.querySelector('input');
+                            input.scrollIntoView = function(opts) {
+                              Element.prototype.scrollIntoView.call(this, opts);
+                              this.replaceWith(this.cloneNode());
+                            };
+                        }""")
+                    self.assertEqual(self.page.evaluate("document.elementFromPoint(110,722).tagName"), "BUTTON")
+                    token = _dismiss_context.set((adapter, None, "LEG1", "PREPARE", []))
+                    try:
+                        xy, err = adapter._prepare_click_target(field)
+                        if case == "scrollable":
+                            self.assertIsNone(err)
+                            self.assertEqual(self.page.evaluate("p=>document.elementFromPoint(...p).tagName", xy), "INPUT")
+                        else:
+                            self.assertIsNone(xy)
+                            self.assertTrue(err)
+                            if case not in ("still_covered", "replaced"):
+                                self.assertEqual(self.page.evaluate("scrollY"), 0)
+                        self.assertEqual(self.page.evaluate("window.presses"), 0)
+                        self.assertEqual(self.page.locator("input").input_value(), "")
+                    finally:
+                        _dismiss_context.reset(token)
+                        field.dispose_hit_proof()
+
     def test_clear_releases_hit_proofs_even_when_box_disappears_after_assert(self):
         from playwright.sync_api import Error, Locator
 

@@ -3,23 +3,25 @@
 #
 # V aktuálnom Phase B blueprinte je live podávanie stávok NATVRDO ZAKÁZANÉ:
 # - Režim --dry-run overí proxy guard a kill-switch (PHASE_B_LIVE_EXECUTION=0) a skončí kódom 0.
-# - Akýkoľvek pokus o live spustenie overí brány a následne zlyhá fail-closed až do budúceho schválenia vlastníkom.
+# - --preflight-only overí brány a skončí. Tento skript nespúšťa exec broker.
 set -euo pipefail
 
 BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DRY_RUN=0
+PREFLIGHT_ONLY=0
 PROXY_CONFIG="${PREFILL_PROXY_CONFIG:-${PHASE_B_PROXY_CONFIG:-}}"
 ALLOW_LOOPBACK_PROXY_FOR_TEST=0
 
 usage() {
   cat >&2 <<'EOF'
-Použitie: phase-b-exec-entrypoint.sh [--dry-run] [--proxy-config PATH] [--allow-loopback-proxy-for-test]
+Použitie: phase-b-exec-entrypoint.sh (--dry-run | --preflight-only) [--proxy-config PATH] [--allow-loopback-proxy-for-test]
 EOF
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
+    --preflight-only) PREFLIGHT_ONLY=1; shift ;;
     --proxy-config)
       [ "$#" -ge 2 ] || { echo "Chýba hodnota pre --proxy-config." >&2; exit 2; }
       PROXY_CONFIG="$2"; shift 2 ;;
@@ -46,6 +48,11 @@ run_proxy_guard() {
   fi
 }
 
+if [ "$PREFLIGHT_ONLY" = "1" ] && { [ "$DRY_RUN" = "1" ] || [ "$ALLOW_LOOPBACK_PROXY_FOR_TEST" = "1" ]; }; then
+  usage
+  exit 2
+fi
+
 if [ "$DRY_RUN" = "1" ]; then
   if [ "${SUREBET_PHASE_B_ALLOW_DIRECT:-0}" != "0" ]; then
     echo "PHASE-B ENTRYPOINT FAIL-CLOSED: SUREBET_PHASE_B_ALLOW_DIRECT musí byť 0 aj v dry-run režime." >&2
@@ -66,5 +73,8 @@ fi
 run_proxy_guard
 "$BIN_DIR/phase-b-kill-switch-check.sh" --mode=live
 
-echo "PHASE-B ENTRYPOINT FAIL-CLOSED: live podávanie stávok nie je v tomto offline blueprinte povolené (vyžaduje budúci sign-off vlastníka)." >&2
-exit 20
+if [ "$PREFLIGHT_ONLY" != "1" ]; then
+  usage
+  exit 2
+fi
+echo "PHASE-B PREFLIGHT OK: len kontrola, exekúcia sa nespustila."

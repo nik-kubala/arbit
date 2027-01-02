@@ -170,6 +170,22 @@ class _PilotRuntimeHandle:
             self.store = None
 
 
+def _pilot_state_path(args) -> Path:
+    """Keep the production writer on the authority's original WAL, without migrating any files."""
+    from ..execution.pilot_authority import STORE
+
+    history = Path(args.history_dir)
+    configured = args.pilot_state_db or os.environ.get("SUREBET_PILOT_STATE_DB")
+    default = history / "pilot" / "pilot_state.sqlite3"
+    if history.absolute() != STORE.parents[1] / "history":
+        return Path(configured) if configured else default
+    if configured and Path(configured) != STORE:
+        raise ValueError("Produkčná DB pilota sa nezhoduje s čítačom rezervácií.")
+    if any(os.path.lexists(str(default) + suffix) for suffix in ("", "-wal", "-shm", "-journal")):
+        raise ValueError("Pred spustením pilota over pôvod druhej DB a jej súborov.")
+    return STORE
+
+
 def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, bettracker=None, arb=None):
     """Nepovinné autentifikované API mikro-pilota (`/api/pilot/*`) + izolované vykonávanie (R21.3).
 
@@ -196,11 +212,13 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
     if not bettracker_enabled or bt_auth is None or not operator_origin or not _loopback_host(host):
         return None
 
-    pilot_db = (
-        args.pilot_state_db
-        or os.environ.get("SUREBET_PILOT_STATE_DB")
-        or os.path.join(args.history_dir, "pilot", "pilot_state.sqlite3")
-    )
+    try:
+        pilot_db = _pilot_state_path(args)
+    except ValueError:
+        # No writer, dispatcher, keeper or pilot routes until the operator
+        # establishes which state is authoritative. Inspector can still run.
+        log.error("Pilot je vypnutý: nejednoznačná databáza rezervácií. Over konfiguráciu a pôvod súborov.")
+        return None
     pilot_journal_db = os.path.join(os.path.dirname(os.path.abspath(pilot_db)), "pilot_journal.sqlite3")
     pilot_audit_sock = getattr(args, "pilot_audit_socket", None) or os.environ.get("SUREBET_PILOT_AUDIT_SOCKET")
     pilot_audit_dir = (

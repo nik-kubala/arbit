@@ -16,6 +16,10 @@ AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/socket-start
 AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/active
 
 [Socket]
+# The guard owns this runtime directory. A replacement guard must never
+# activate a stale listener even if its predecessor's stop job failed.
+ExecStartPost=/usr/bin/ln -PT /run/surebet-phase-b-exec-guard/active /run/surebet-phase-b-exec-guard/admitted
+ExecStopPost=/usr/bin/rm -f /run/surebet-phase-b-exec-guard/admitted
 ListenStream=/run/surebet-phase-b-broker/exec-broker.sock
 SocketUser=surebet-exec
 SocketGroup=surebet-server

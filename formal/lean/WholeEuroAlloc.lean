@@ -1365,6 +1365,127 @@ theorem live_cent_cliff :
     livePairNet a a 1 1 0 2 = 0 := by
   decide
 
+/-! Pilot v2 supplementary limits: fixed ceilings (25 EUR total, 24 EUR per leg,
+    3 tickets per bookmaker/day, 25 EUR attempt loss, 1000 EUR daily loss,
+    100 bp = 1% net ROI floor). Stored owner policy may only narrow these. -/
+
+structure PilotV2Limits where
+  totalCents : Nat
+  legCents : Nat
+  dailyTickets : Nat
+  attemptLossCents : Nat
+  dailyLossCents : Nat
+  minRoiBp : Nat
+  deriving Repr, DecidableEq
+
+def pilotV2HardLimits : PilotV2Limits :=
+  { totalCents := 2500
+    legCents := 2400
+    dailyTickets := 3
+    attemptLossCents := 2500
+    dailyLossCents := 100000
+    minRoiBp := 100 }
+
+def pilotV2NarrowLimits (policyMaxEur policyDaily policyMinRoiBp : Nat) : PilotV2Limits :=
+  let total := min (policyMaxEur * 100) 2500
+  { totalCents := total
+    legCents := if total ≤ 100 then 0 else min 2400 (total - 100)
+    dailyTickets := min 3 policyDaily
+    attemptLossCents := 2500
+    dailyLossCents := 100000
+    minRoiBp := max policyMinRoiBp 100 }
+
+def pilotV2StakesValid (lim : PilotV2Limits) (e1 e2 : Nat) (costs : Option (Nat × Nat)) : Bool :=
+  match costs with
+  | none => false
+  | some (c1, c2) =>
+      decide (1 ≤ e1 ∧ 1 ≤ e2 ∧
+        100 * e1 ≤ lim.legCents ∧ 100 * e2 ≤ lim.legCents ∧
+        100 * e1 + 100 * e2 ≤ lim.totalCents ∧
+        100 * e1 + 100 * e2 + c1 + c2 ≤ lim.attemptLossCents)
+
+def pilotV2NetAdmissible (lim : PilotV2Limits) (a b : ValidOdds) (e1 e2 : Nat)
+    (costs : Option (Nat × Nat)) : Bool :=
+  pilotV2StakesValid lim e1 e2 costs &&
+    liveKnownFloor a b e1 e2 (max lim.minRoiBp 100) (costs.map fun c => (c.1 + c.2, c.1 + c.2))
+
+theorem pilotV2_policy_only_narrows (policyMaxEur policyDaily policyMinRoiBp : Nat) :
+    let l := pilotV2NarrowLimits policyMaxEur policyDaily policyMinRoiBp
+    l.totalCents ≤ 2500 ∧
+    l.legCents ≤ 2400 ∧
+    l.dailyTickets ≤ 3 ∧
+    l.attemptLossCents = 2500 ∧
+    l.dailyLossCents = 100000 ∧
+    100 ≤ l.minRoiBp ∧
+    (l.totalCents < 200 → ∀ e1 e2 costs, pilotV2StakesValid l e1 e2 costs = false) := by
+  dsimp only [pilotV2NarrowLimits]
+  refine ⟨by omega, ?_, by omega, rfl, rfl, by omega, ?_⟩
+  · split <;> omega
+  · intro hlt e1 e2 costs
+    cases costs with
+    | none => rfl
+    | some c =>
+      simp only [pilotV2StakesValid, decide_eq_false_iff_not]
+      intro hok
+      omega
+
+theorem pilotV2_stakes_bounds (pMax pDaily pBp e1 e2 : Nat) (costs : Option (Nat × Nat))
+    (h : pilotV2StakesValid (pilotV2NarrowLimits pMax pDaily pBp) e1 e2 costs = true) :
+    1 ≤ e1 ∧ e1 ≤ 24 ∧ 1 ≤ e2 ∧ e2 ≤ 24 ∧ e1 + e2 ≤ 25 ∧
+    ∃ c1 c2, costs = some (c1, c2) ∧ 100 * e1 + 100 * e2 + c1 + c2 ≤ 2500 := by
+  cases costs with
+  | none => cases h
+  | some c =>
+    cases c with
+    | mk c1 c2 =>
+      simp only [pilotV2StakesValid, pilotV2NarrowLimits, decide_eq_true_eq] at h
+      have ⟨he1, he2, hl1, hl2, htot, hloss⟩ := h
+      have hleg : (if min (pMax * 100) 2500 ≤ 100 then 0 else min 2400 (min (pMax * 100) 2500 - 100)) ≤ 2400 := by
+        split <;> omega
+      exact ⟨he1, by omega, he2, by omega, by omega, c1, c2, rfl, hloss⟩
+
+theorem pilotV2_net_roi_floor_exact (pMax pDaily pBp : Nat) (a b : ValidOdds) (e1 e2 : Nat)
+    (costs : Option (Nat × Nat))
+    (h : pilotV2NetAdmissible (pilotV2NarrowLimits pMax pDaily pBp) a b e1 e2 costs = true) :
+    1 ≤ e1 ∧ e1 ≤ 24 ∧ 1 ≤ e2 ∧ e2 ≤ 24 ∧ e1 + e2 ≤ 25 ∧
+    ∃ c1 c2, costs = some (c1, c2) ∧ 100 * e1 + 100 * e2 + c1 + c2 ≤ 2500 ∧
+      liveFloor (liveNet (floorPayout a (100 * e1)) 0 (c1 + c2) (100 * e1 + 100 * e2))
+        (100 * e1 + 100 * e2) (max pBp 100) ∧
+      liveFloor (liveNet (floorPayout b (100 * e2)) 0 (c1 + c2) (100 * e1 + 100 * e2))
+        (100 * e1 + 100 * e2) (max pBp 100) := by
+  simp only [pilotV2NetAdmissible, Bool.and_eq_true] at h
+  have ⟨he1, he1m, he2, he2m, hsum, c1, c2, hcosts, hloss⟩ :=
+    pilotV2_stakes_bounds pMax pDaily pBp e1 e2 costs h.1
+  have hfloor := h.2
+  rw [hcosts] at hfloor
+  simp only [Option.map] at hfloor
+  have hbp : max (pilotV2NarrowLimits pMax pDaily pBp).minRoiBp 100 = max pBp 100 := by
+    dsimp only [pilotV2NarrowLimits]; omega
+  rw [hbp] at hfloor
+  have ⟨hf1, hf2⟩ := (live_pair_iff a b e1 e2 (max pBp 100) (c1 + c2) (c1 + c2)).mp hfloor
+  exact ⟨he1, he1m, he2, he2m, hsum, c1, c2, hcosts, hloss, hf1, hf2⟩
+
+theorem pilotV2_missing_costs_always_vetoed (lim : PilotV2Limits) (a b : ValidOdds) (e1 e2 : Nat) :
+    pilotV2StakesValid lim e1 e2 none = false ∧
+    pilotV2NetAdmissible lim a b e1 e2 none = false := by
+  simp [pilotV2StakesValid, pilotV2NetAdmissible]
+
+theorem pilotV2_attempt_loss_and_roi_boundary_witness :
+    let o202 : ValidOdds := ⟨202, 100, by decide, by decide⟩
+    let o211 : ValidOdds := ⟨211, 100, by decide, by decide⟩
+    let o210 : ValidOdds := ⟨210, 100, by decide, by decide⟩
+    let o195 : ValidOdds := ⟨195, 100, by decide, by decide⟩
+    pilotV2StakesValid pilotV2HardLimits 24 1 (some (0, 0)) = true ∧
+    pilotV2StakesValid pilotV2HardLimits 25 1 (some (0, 0)) = false ∧
+    pilotV2StakesValid pilotV2HardLimits 13 13 (some (0, 0)) = false ∧
+    pilotV2StakesValid pilotV2HardLimits 12 13 (some (1, 0)) = false ∧
+    pilotV2StakesValid pilotV2HardLimits 12 12 (some (60, 40)) = true ∧
+    pilotV2NetAdmissible pilotV2HardLimits o202 o202 1 1 (some (0, 0)) = true ∧
+    pilotV2NetAdmissible pilotV2HardLimits o202 o202 1 1 (some (1, 0)) = false ∧
+    pilotV2NetAdmissible pilotV2HardLimits o211 o195 12 13 (some (0, 0)) = true ∧
+    pilotV2NetAdmissible pilotV2HardLimits o210 o195 12 13 (some (0, 0)) = false := by
+  decide
+
 end WholeEuroAlloc
 
 -- ============================================================================
@@ -1405,3 +1526,8 @@ end WholeEuroAlloc
 #print axioms WholeEuroAlloc.live_pair_iff
 #print axioms WholeEuroAlloc.live_grid_complete
 #print axioms WholeEuroAlloc.live_cent_cliff
+#print axioms WholeEuroAlloc.pilotV2_policy_only_narrows
+#print axioms WholeEuroAlloc.pilotV2_stakes_bounds
+#print axioms WholeEuroAlloc.pilotV2_net_roi_floor_exact
+#print axioms WholeEuroAlloc.pilotV2_missing_costs_always_vetoed
+#print axioms WholeEuroAlloc.pilotV2_attempt_loss_and_roi_boundary_witness

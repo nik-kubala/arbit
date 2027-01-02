@@ -730,6 +730,7 @@ class OneShotTests(unittest.TestCase):
         self.store.observe_submit("attempt", "LEG1", 101)
         # Reconstruct the exact pre-extension schema with its first observation.
         self.store._conn.execute("DROP TABLE IF EXISTS pilot_finance_v1_incident_bounds")
+        self.store._conn.execute("DROP TABLE pilot_finance_v2_reservations")
         self.store.close()
         with PilotStore(self.path, clock=lambda: self.now) as peer:
             peer.resolve_submit("attempt", "LEG1",

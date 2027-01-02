@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import socket
 import sys
 import time
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 APPROVAL = Path("/run/surebet-server/live-approved")
+EXEC_ACTIVE = Path("/run/surebet-phase-b-exec-guard/active")
 MIN_AVAILABLE_GIB = 8
 SAMPLE_INTERVAL_SEC = 3
 # R21.1: Calibrated for 6-core non-HT proxmox2 hosting 7/7 prematch scrapers + ArbSearch
@@ -28,27 +30,28 @@ class Sample(NamedTuple):
 
 
 def read_sample(proc: Path = Path("/proc")) -> Sample:
-    def field(path: str, key: str) -> str:
-        for line in (proc / path).read_text().splitlines():
-            name, _, value = line.partition(" ")
-            if name == key and value.strip():
-                return value.split()[0]
-        raise ValueError(f"{path}: chýba {key}")
+    def field(path: str, key: str) -> list[str]:
+        row, = (line.split() for line in (proc / path).read_text(encoding="ascii").splitlines()
+                if line.lstrip().startswith(key))
+        if row[0] != key or len(row) < 2:
+            raise ValueError(f"{path}: neplatné {key}")
+        return row[1:]
 
     def psi(resource: str) -> float:
-        avg = field(f"pressure/{resource}", "some")
-        if not avg.startswith("avg10="):
+        fields = field(f"pressure/{resource}", "some")
+        avg, = (item for item in fields if item.startswith("avg10="))
+        if not re.fullmatch(r"avg10=[0-9]+(?:\.[0-9]+)?", avg):
             raise ValueError(f"{resource}: chýba avg10")
         value = float(avg[6:])
         if not math.isfinite(value) or not 0 <= value <= 100:
             raise ValueError(f"{resource}: neplatné avg10")
         return value
 
-    available = int(field("meminfo", "MemAvailable:"))
-    swap = int(field("vmstat", "pswpout"))
-    if available < 0 or swap < 0:
+    ram, unit = field("meminfo", "MemAvailable:")
+    count, = field("vmstat", "pswpout")
+    if unit != "kB" or not ram.isdigit() or not count.isdigit():
         raise ValueError("neplatné MemAvailable alebo pswpout")
-    return Sample(available, psi("cpu"), psi("memory"), swap)
+    return Sample(int(ram), psi("cpu"), psi("memory"), int(count))
 
 
 class Guard:
@@ -97,14 +100,23 @@ def main() -> int:
             if not APPROVAL.is_file():
                 raise ValueError("chýba schválenie prevádzkového zberu")
             notify.sendall(b"READY=1\nWATCHDOG=1")
-            while APPROVAL.is_file():
-                time.sleep(SAMPLE_INTERVAL_SEC)
-                if not APPROVAL.is_file():
-                    break
-                reason = guard.stop_reason(read_sample())
-                if reason:
-                    raise ValueError(reason)
-                notify.sendall(b"WATCHDOG=1")
+            try:
+                while APPROVAL.is_file():
+                    time.sleep(SAMPLE_INTERVAL_SEC)
+                    if not APPROVAL.is_file():
+                        break
+                    reason = guard.stop_reason(read_sample())
+                    if reason:
+                        raise ValueError(reason)
+                    notify.sendall(b"WATCHDOG=1")
+            finally:
+                # Zablokuj nové RPC pred logovaním a ukončovaním interpretera.
+                # Pri SIGKILL alebo chybe zápisu ostáva väzba na /proc a ExecStopPost.
+                try:
+                    if os.readlink(EXEC_ACTIVE) == f"/proc/{os.getpid()}/task":
+                        EXEC_ACTIVE.unlink()
+                except OSError:
+                    pass
         return 0
     except (OSError, ValueError, KeyError) as exc:
         print(f"STOP prevádzkového zberu: {exc}", file=sys.stderr, flush=True)

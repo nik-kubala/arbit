@@ -707,11 +707,16 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                     "close_fn": lambda _bk=bk: alive.__setitem__(_bk, False),
                 }
 
+            psi, mem = root / "psi", root / "mem"
+            psi.write_text("some avg10=4.00 avg60=3.50 avg300=3.00 total=1\n", encoding="utf-8")
+            self._set_mem(mem, 16)
             pool = self.mod._WarmBrowserPoolManager(
                 profiles_dir=root / "profiles",
                 proxy_config="/nonexistent/proxy.json",
                 warm_stagger_sec=0.0,
                 slot_launcher=_launcher,
+                cpu_psi_path=str(psi),
+                meminfo_path=str(mem),
             )
             try:
                 for bk, exp_cls in cls_map.items():

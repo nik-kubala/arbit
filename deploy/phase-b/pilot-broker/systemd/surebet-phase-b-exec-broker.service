@@ -2,16 +2,20 @@
 Description=Surebet Phase B Isolated Execution Broker (surebet-exec only, double-locked PHASE_B_LIVE_EXECUTION=0 default, Guard-bound)
 RefuseManualStart=yes
 BindsTo=surebet-phase-b-exec-broker.socket
+Wants=surebet-phase-b-pilot-authorization.socket
+After=surebet-phase-b-pilot-authorization.socket
 After=surebet-phase-b-exec-broker.socket surebet-server-collection-guard.service
 Requisite=surebet-server-collection-guard.service
 StopPropagatedFrom=surebet-server-collection-guard.service
 AssertPathExists=/run/surebet-server/live-approved
+AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/admitted
 AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/active
 # Includes a pending or interrupted start until its final acknowledgement.
 AssertPathExistsGlob=!/run/surebet-phase-b-exec-stop.pending*
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=exec
 Slice=surebet-phase-b.slice
 User=surebet-exec
 Group=surebet-exec
@@ -22,6 +26,7 @@ Environment=HOME=/var/lib/surebet-phase-b/tmp
 Environment=XDG_CONFIG_HOME=/var/lib/surebet-phase-b/tmp/.config
 Environment=XDG_CACHE_HOME=/var/lib/surebet-phase-b/tmp/.cache
 Environment=PHASE_B_LIVE_EXECUTION=0
+Environment=PHASE_B_PILOT_DB=unix:/run/surebet-phase-b-pilot-authorization.sock
 Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0
 Environment=PREFILL_PROXY_FAIL_CLOSED=1
 Environment=PREFILL_PROXY_RELAY_HOST=127.0.0.1
@@ -29,9 +34,12 @@ Environment=PHASE_B_RO_PROFILES_DIR=/var/lib/surebet-phase-b/profiles
 Environment=PHASE_B_RO_PROXY_CONFIG=/etc/surebet-phase-b/proxy.json
 Environment=PHASE_B_RO_LOCK_FILE=/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock
 Environment=PHASE_B_RO_CPU_PSI_MAX_AVG10=35.0
-Environment=PHASE_B_RO_MEM_MIN_GIB=11
+Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=9
 ExecStart=/usr/bin/python3 -B /opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-exec-broker --audit-dir /var/lib/surebet-phase-b/audit --profiles-dir /var/lib/surebet-phase-b/profiles --proxy-config /etc/surebet-phase-b/proxy.json --lock-file /var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock --allowed-users surebet-server,root
 Restart=no
+# After=socket keeps the RPC endpoint until this unprivileged helper exits.
+# A pending operator STOP skips the wait, including during automatic drain.
+ExecStop=/usr/bin/python3 -IB /opt/surebet-phase-b/current/surebet/server/phase_b_guard.py
 TimeoutStopSec=15s
 KillSignal=SIGTERM
 MemoryAccounting=yes

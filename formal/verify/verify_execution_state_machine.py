@@ -3199,6 +3199,10 @@ def _run_spec_only_verification(stats: VerifierStats) -> None:
     if r35_path.is_file():
         _load_r35_verifier().run_spec_only_r35_suites(stats)
 
+    v2_path = Path(__file__).resolve().parent / "verify_pilot_v2.py"
+    if v2_path.is_file():
+        _load_v2_verifier().run_spec_only_v2_suites(stats)
+
 
 def _load_r35_verifier():
     verify_dir = str(Path(__file__).resolve().parent)
@@ -3207,6 +3211,15 @@ def _load_r35_verifier():
     import verify_pilot_r35
 
     return verify_pilot_r35
+
+
+def _load_v2_verifier():
+    verify_dir = str(Path(__file__).resolve().parent)
+    if verify_dir not in sys.path:
+        sys.path.insert(0, verify_dir)
+    import verify_pilot_v2
+
+    return verify_pilot_v2
 
 
 # The raw R16 window includes its endpoint and uses a ticket in preference
@@ -3889,6 +3902,9 @@ def main(argv: list[str] | None = None) -> int:
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
                 if r35_path.is_file():
                     _load_r35_verifier().run_execution_r35_suites(stats)
+                v2_path = Path(__file__).resolve().parent / "verify_pilot_v2.py"
+                if v2_path.is_file():
+                    _load_v2_verifier().run_execution_v2_suites(stats)
 
         elapsed = round(time.monotonic() - t0, 3)
         summary = {

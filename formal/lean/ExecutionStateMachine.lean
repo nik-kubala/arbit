@@ -4923,6 +4923,544 @@ theorem external_escalation_exact_and_terminal (m t : ExecMachine) (p : PressPla
   · rw [if_neg phase] at h
     contradiction
 
+/-! ## 11. Pilot v2 Supplementary Proofs: Pre-Revalidation, 5s Reserve, One-Attempt Auth & DRY Isolation -/
+
+/-- Revalidation status values observed at Lane A dispatch for `pilot_policy/v2`. -/
+inductive V2RevalStatus where
+  | detected
+  | refreshing
+  | estimated
+  | confirmed
+  | invalidated
+  deriving Repr, DecidableEq
+
+/-- Lane A candidate entering `pilot_policy/v2` before waiting for revalidation. -/
+structure PilotV2Candidate where
+  identityScore : Nat
+  identityVerified : Bool
+  revalStatus : V2RevalStatus
+  hardConflict : Bool
+  identityValidUntil : Option Nat
+  start1 : Nat
+  start2 : Nat
+  quoteConfirmedAt : Option Nat
+  profitBp : Nat
+  leg1Book : SkBookmaker
+  leg2Book : SkBookmaker
+  deriving Repr, DecidableEq
+
+/-- Pilot v2 admission predicate: identity score ≥ 60, no hard conflict, not invalidated,
+    kickoff still strictly in the future, no quote-age gate (clock-ahead still blocked),
+    profit ≥ 100 bp, distinct books, online-cancellable Leg 1. -/
+def pilotV2CandidateAdmits (c : PilotV2Candidate) (now : Nat) : Bool :=
+  decide (60 ≤ c.identityScore ∧ c.identityScore ≤ 100) &&
+  !c.hardConflict &&
+  (c.revalStatus != .invalidated) &&
+  decide (now < c.start1 ∧ now < c.start2) &&
+  (match c.identityValidUntil with | none => true | some u => decide (now < u)) &&
+  (match c.quoteConfirmedAt with | none => true | some q => decide (q ≤ now)) &&
+  decide (100 ≤ c.profitBp) &&
+  (c.leg1Book != c.leg2Book) &&
+  (skLiveCapability c.leg1Book).onlineCancelSupported
+
+theorem pilotV2_admits_without_revalidation_witness :
+    let base : PilotV2Candidate :=
+      { identityScore := 60
+        identityVerified := false
+        revalStatus := .detected
+        hardConflict := false
+        identityValidUntil := none
+        start1 := 1006
+        start2 := 1006
+        quoteConfirmedAt := none
+        profitBp := 100
+        leg1Book := .fortunaSK
+        leg2Book := .nikeSK }
+    pilotV2CandidateAdmits base 1000 = true ∧
+    pilotV2CandidateAdmits { base with revalStatus := .refreshing, quoteConfirmedAt := some 1 } 1000 = true ∧
+    pilotV2CandidateAdmits { base with identityScore := 59 } 1000 = false ∧
+    pilotV2CandidateAdmits { base with revalStatus := .invalidated } 1000 = false ∧
+    pilotV2CandidateAdmits { base with hardConflict := true } 1000 = false := by
+  decide
+
+theorem pilotV2_score_ge_60_and_no_conflict (c : PilotV2Candidate) (now : Nat)
+    (h : pilotV2CandidateAdmits c now = true) :
+    60 ≤ c.identityScore ∧ c.identityScore ≤ 100 ∧ c.hardConflict = false ∧
+    c.revalStatus ≠ .invalidated ∧ now < c.start1 ∧ now < c.start2 ∧
+    (∀ u, c.identityValidUntil = some u → now < u) ∧
+    100 ≤ c.profitBp ∧ c.leg1Book ≠ .synottip ∧ c.leg1Book ≠ c.leg2Book := by
+  unfold pilotV2CandidateAdmits at h
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq, bne_iff_ne] at h
+  have ⟨⟨⟨⟨⟨⟨⟨⟨hscore, hconf⟩, hrev⟩, hst⟩, hid⟩, _⟩, hprof⟩, hdiff⟩, hcap⟩ := h
+  refine ⟨hscore.1, hscore.2, hconf, hrev, hst.1, hst.2, ?_, hprof, ?_, hdiff⟩
+  · intro u hu
+    rw [hu] at hid
+    exact of_decide_eq_true hid
+  · intro hsyn
+    rw [hsyn] at hcap
+    cases hcap
+
+theorem pilotV2_no_quote_age_but_kickoff_and_clock_ahead_apply
+    (c : PilotV2Candidate) (now q : Nat) (hq : q ≤ now) :
+    pilotV2CandidateAdmits { c with quoteConfirmedAt := none } now =
+      pilotV2CandidateAdmits { c with quoteConfirmedAt := some q } now ∧
+    (c.start1 ≤ now ∨ c.start2 ≤ now ∨
+      (∃ qf, c.quoteConfirmedAt = some qf ∧ now < qf) →
+      pilotV2CandidateAdmits c now = false) := by
+  constructor
+  · simp [pilotV2CandidateAdmits, hq]
+  · intro hbad
+    unfold pilotV2CandidateAdmits
+    cases hbad with
+    | inl hs1 =>
+      have hn : ¬ (now < c.start1) := by omega
+      simp [hn]
+    | inr hrest =>
+      cases hrest with
+      | inl hs2 =>
+        have hn : ¬ (now < c.start2) := by omega
+        simp [hn]
+      | inr hfwd =>
+        cases hfwd with
+        | intro qf hqpair =>
+          have hn : ¬ (qf ≤ now) := by omega
+          simp [hqpair.1, hn]
+
+/-! ### 11b. Pilot v2 Deadlines, 5s Storno Reserve & Removal of 15s Post-Fill Age Cap -/
+
+def pilotV2StornoReserveMs : Nat := 5000
+def pilotV2StornoReserveSec : Nat := 5
+
+def optMin (a : Nat) : Option Nat → Nat
+  | none => a
+  | some x => min a x
+
+/-- Binding limits for Pilot v2 press deadlines (milliseconds).
+    `optPublication`, `optPrice`, `optIdentity` are optional; `plan`, `prep`,
+    `start1`, `start2`, `grantExpiry` and `reserve ≥ 5000` are mandatory.
+    There is intentionally NO `confirmed2 + 15000` limit. -/
+structure PilotV2PressLimits where
+  plan : Nat
+  prep : Nat
+  priorStorno : Nat
+  start1 : Nat
+  start2 : Nat
+  grantExpiry : Nat
+  window : Nat
+  reserve : Nat
+  confirmed2 : Nat
+  optPublication : Option Nat
+  optPrice : Option Nat
+  optIdentity : Option Nat
+  deriving Repr, DecidableEq
+
+def pilotV2ExternalEnd (d : PilotV2PressLimits) : Nat :=
+  optMin (optMin (optMin d.grantExpiry d.optPublication) d.optPrice) d.optIdentity
+
+def pilotV2FirstPressEnd (d : PilotV2PressLimits) : Option Nat :=
+  if pilotV2StornoReserveMs ≤ d.reserve then
+    some (min (min d.plan (min d.prep d.start1) - d.reserve)
+              (min d.start2 (pilotV2ExternalEnd d)))
+  else none
+
+def pilotV2ProtectionEnd (d : PilotV2PressLimits) (r : PressReceipt) : Nat :=
+  min d.plan (min d.prep (min d.priorStorno
+    (min r.ticketUntil (min (r.terms.accepted + d.window) d.start1))))
+
+def pilotV2SecondPressEnd (d : PilotV2PressLimits) (r : PressReceipt) : Option Nat :=
+  if pilotV2StornoReserveMs ≤ d.reserve then
+    some (min (pilotV2ProtectionEnd d r - d.reserve)
+              (min d.start2 (pilotV2ExternalEnd d)))
+  else none
+
+def pilotV2HedgeChecks (planned fresh : Option NativeSelection)
+    (priceUnchanged stornoActivated otherChecks : Bool)
+    (recorded accepted confirmed2 now start1 start2 d1 marginSec : Nat) : Bool :=
+  sameSelection planned fresh && priceUnchanged && stornoActivated && otherChecks &&
+  decide (0 < accepted ∧ accepted ≤ confirmed2 ∧ confirmed2 ≤ now ∧
+    recorded ≤ now ∧ now < start1 ∧ now < start2 ∧
+    now + max marginSec pilotV2StornoReserveSec < d1)
+
+private theorem optMin_le_left (a : Nat) (b : Option Nat) : optMin a b ≤ a := by
+  cases b with
+  | none => exact Nat.le_refl a
+  | some x => simp [optMin]; omega
+
+private theorem optMin_le_some (a x : Nat) : optMin a (some x) ≤ x := by
+  simp [optMin]; omega
+
+theorem pilotV2_first_press_enforces_kickoff_and_5s_reserve
+    (d : PilotV2PressLimits) (lim now : Nat)
+    (hend : pilotV2FirstPressEnd d = some lim) (hnow : now < lim) :
+    5000 ≤ d.reserve ∧
+    now + 5000 < d.plan ∧ now + 5000 < d.prep ∧ now + 5000 < d.start1 ∧
+    now < d.start2 ∧ now < d.grantExpiry ∧
+    (∀ u, d.optIdentity = some u → now < u) := by
+  unfold pilotV2FirstPressEnd at hend
+  split at hend
+  · rename_i hres
+    simp only [Option.some.injEq] at hend
+    subst lim
+    have hext_g : pilotV2ExternalEnd d ≤ d.grantExpiry := by
+      unfold pilotV2ExternalEnd
+      have h1 := optMin_le_left (optMin (optMin d.grantExpiry d.optPublication) d.optPrice) d.optIdentity
+      have h2 := optMin_le_left (optMin d.grantExpiry d.optPublication) d.optPrice
+      have h3 := optMin_le_left d.grantExpiry d.optPublication
+      omega
+    have hext_id : ∀ u, d.optIdentity = some u → pilotV2ExternalEnd d ≤ u := by
+      intro u hu
+      unfold pilotV2ExternalEnd
+      rw [hu]
+      exact optMin_le_some _ u
+    have hr_val : d.reserve ≥ 5000 := hres
+    refine ⟨hr_val, by omega, by omega, by omega, by omega, by omega, ?_⟩
+    intro u hu
+    have hle := hext_id u hu
+    omega
+  · cases hend
+
+theorem pilotV2_second_press_no_15s_enforces_reread_kickoff_5s_reserve
+    (d : PilotV2PressLimits) (r : PressReceipt) (planned fresh : Option NativeSelection)
+    (priceUnchanged otherChecks : Bool) (recorded now margin lim : Nat)
+    (hend : pilotV2SecondPressEnd d r = some lim) (hnow : now < lim)
+    (hchk : pilotV2HedgeChecks planned fresh priceUnchanged r.activated otherChecks
+      recorded r.terms.accepted d.confirmed2 now d.start1 d.start2
+      (pilotV2ProtectionEnd d r) margin = true) :
+    r.terms.accepted ≤ d.confirmed2 ∧ d.confirmed2 ≤ now ∧ recorded ≤ now ∧
+    priceUnchanged = true ∧ (∃ k, planned = some k ∧ fresh = some k) ∧
+    r.activated = true ∧
+    now + 5000 < pilotV2ProtectionEnd d r ∧
+    now + 5000 < d.start1 ∧ now + 5000 < r.ticketUntil ∧
+    now + 5000 < r.terms.accepted + d.window ∧
+    now < d.start2 ∧ now < d.grantExpiry := by
+  unfold pilotV2SecondPressEnd at hend
+  split at hend
+  · rename_i hres
+    simp only [Option.some.injEq] at hend
+    subst lim
+    have hext_g : pilotV2ExternalEnd d ≤ d.grantExpiry := by
+      unfold pilotV2ExternalEnd
+      have h1 := optMin_le_left (optMin (optMin d.grantExpiry d.optPublication) d.optPrice) d.optIdentity
+      have h2 := optMin_le_left (optMin d.grantExpiry d.optPublication) d.optPrice
+      have h3 := optMin_le_left d.grantExpiry d.optPublication
+      omega
+    simp only [pilotV2HedgeChecks, Bool.and_eq_true, decide_eq_true_eq,
+      submit_selection_exact] at hchk
+    have ⟨⟨⟨⟨⟨k, hp, hf⟩, hprice⟩, hact⟩, _⟩, _, hacc_le, hconf_le, hrec_le, _, _, _⟩ := hchk
+    have hr_val : d.reserve ≥ 5000 := hres
+    have h1 : now < pilotV2ProtectionEnd d r - d.reserve := Nat.lt_of_lt_of_le hnow (Nat.min_le_left _ _)
+    have h2 : now < min d.start2 (pilotV2ExternalEnd d) := Nat.lt_of_lt_of_le hnow (Nat.min_le_right _ _)
+    have hnow_s2 : now < d.start2 := Nat.lt_of_lt_of_le h2 (Nat.min_le_left _ _)
+    have hnow_ext : now < pilotV2ExternalEnd d := Nat.lt_of_lt_of_le h2 (Nat.min_le_right _ _)
+    have hnow_g : now < d.grantExpiry := Nat.lt_of_lt_of_le hnow_ext hext_g
+    have hnow_prot : now + 5000 < pilotV2ProtectionEnd d r := by omega
+    have hp_tk : pilotV2ProtectionEnd d r ≤ r.ticketUntil :=
+      Nat.le_trans (Nat.min_le_right _ _)
+        (Nat.le_trans (Nat.min_le_right _ _)
+          (Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _)))
+    have hp_win : pilotV2ProtectionEnd d r ≤ r.terms.accepted + d.window :=
+      Nat.le_trans (Nat.min_le_right _ _)
+        (Nat.le_trans (Nat.min_le_right _ _)
+          (Nat.le_trans (Nat.min_le_right _ _)
+            (Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_left _ _))))
+    have hp_s1 : pilotV2ProtectionEnd d r ≤ d.start1 :=
+      Nat.le_trans (Nat.min_le_right _ _)
+        (Nat.le_trans (Nat.min_le_right _ _)
+          (Nat.le_trans (Nat.min_le_right _ _)
+            (Nat.le_trans (Nat.min_le_right _ _) (Nat.min_le_right _ _))))
+    exact ⟨hacc_le, hconf_le, hrec_le, hprice, ⟨k, hp, hf⟩, hact,
+      hnow_prot, Nat.lt_of_lt_of_le hnow_prot hp_s1,
+      Nat.lt_of_lt_of_le hnow_prot hp_tk, Nat.lt_of_lt_of_le hnow_prot hp_win,
+      hnow_s2, hnow_g⟩
+  · cases hend
+
+theorem pilotV2_no_15s_cap_but_reread_and_reserve_witness :
+    let key : NativeSelection := ⟨.fortunaSK, 1, 1, 1, 1⟩
+    let r : PressReceipt :=
+      { order := ⟨1, some key, 100000⟩
+        second := false
+        presses := 1
+        answer := ⟨.fill, 1, some key, 100000, some ⟨7, 100000, 1200, 210⟩⟩
+        terms := ⟨7, 100000, 1200, 210⟩
+        providerAt := 100000
+        activated := true
+        ticketUntil := 260000 }
+    let d : PilotV2PressLimits :=
+      { plan := 300000
+        prep := 290000
+        priorStorno := 250000
+        start1 := 300000
+        start2 := 300000
+        grantExpiry := 300000
+        window := 600000
+        reserve := 5000
+        confirmed2 := 105000
+        optPublication := none
+        optPrice := none
+        optIdentity := none }
+    pilotV2SecondPressEnd d r = some 245000 ∧
+    130000 < 245000 ∧
+    pilotV2HedgeChecks (some key) (some key) true true true 129 100 105 130 300 300 250 0 = true ∧
+    finalHedgeChecks true true true 100 105 130 300 = false ∧
+    pilotV2HedgeChecks (some key) (some key) true true true 129 100 99 130 300 300 250 0 = false ∧
+    pilotV2HedgeChecks (some key) (some key) false true true 129 100 105 130 300 300 250 0 = false ∧
+    pilotV2HedgeChecks (some key) (some key) true true true 129 100 105 130 300 130 250 0 = false ∧
+    pilotV2HedgeChecks (some key) (some key) true true true 129 100 105 130 300 300 135 0 = false ∧
+    130 < 135 := by
+  refine ⟨rfl, by decide, ?_, ?_, ?_, ?_, ?_, ?_, by decide⟩ <;>
+    (simp [pilotV2HedgeChecks, sameSelection, finalHedgeChecks, pilotV2StornoReserveSec]; try decide)
+
+/-! ### 11c. Pilot v2 One-Attempt Authorization, DRY Isolation & Broker Preflight Gate -/
+
+inductive PilotPolicyVer where
+  | legacyV1
+  | pilotV2
+  deriving Repr, DecidableEq
+
+inductive PlanSchema where
+  | unversionedV1
+  | versionedV2
+  deriving Repr, DecidableEq
+
+structure PilotV2AuthGrant where
+  attemptId : Nat
+  oppHash : Nat
+  binding : Nat
+  leg1Cents : Nat
+  leg2Cents : Nat
+  costCents : Nat
+  issuedAt : Nat
+  expiresAt : Nat
+  start1 : Nat
+  start2 : Nat
+  optIdentityUntil : Option Nat
+  score : Nat
+  hardConflict : Bool
+  netRoiOk : Bool
+  deriving Repr, DecidableEq
+
+def authorizePilotV2Grant (mode : PilotOpMode) (envLive allowUnverified : Bool)
+    (ver : PilotPolicyVer) (schema : PlanSchema) (g : PilotV2AuthGrant)
+    (now tariffExp : Nat) : Option PilotV2AuthGrant :=
+  if mode == .live && envLive && !allowUnverified &&
+      ver == .pilotV2 && schema == .versionedV2 &&
+      decide (60 ≤ g.score ∧ g.score ≤ 100) && !g.hardConflict && g.netRoiOk &&
+      decide (100 ≤ g.leg1Cents ∧ g.leg1Cents ≤ 2400 ∧
+        100 ≤ g.leg2Cents ∧ g.leg2Cents ≤ 2400 ∧
+        g.leg1Cents + g.leg2Cents + g.costCents ≤ 2500 ∧
+        g.issuedAt ≤ now ∧ now < g.expiresAt ∧
+        g.expiresAt ≤ min (g.issuedAt + 120)
+          (min tariffExp (optMin (min g.start1 g.start2) g.optIdentityUntil))) then
+    some g
+  else none
+
+def legacyMicroAcceptsSchema (schema : PlanSchema) : Bool :=
+  schema == .unversionedV1
+
+def pilotV2AcceptsSchema (schema : PlanSchema) : Bool :=
+  schema == .versionedV2
+
+/-- Effective permission for this request. A committed owner expires at the drain
+deadline. Neither the owner nor the automatic guard can override emergency STOP. -/
+def pilotV2GuardAllows (running emergency isStart : Bool) (owner : Option Nat) (req : Nat) : Bool :=
+  !emergency && (running || (!isStart && decide (owner = some req)))
+
+theorem pilotV2_guard_stopped_iff_committed_continuation
+    (emergency isStart : Bool) (owner : Option Nat) (req : Nat) :
+    pilotV2GuardAllows false emergency isStart owner req = true ↔
+      emergency = false ∧ isStart = false ∧ owner = some req := by
+  simp [pilotV2GuardAllows]
+
+theorem pilotV2_emergency_blocks_even_committed
+    (running isStart : Bool) (owner : Option Nat) (req : Nat) :
+    pilotV2GuardAllows running true isStart owner req = false := by
+  simp [pilotV2GuardAllows]
+
+structure PilotV2BrokerGate where
+  attemptId : Nat
+  closed : Bool
+  halted : Bool
+  guardClear : Bool  -- pilotV2GuardAllows for the current request
+  firstFilled : Bool
+  activeGrant : Option PilotV2AuthGrant
+  deriving Repr, DecidableEq
+
+/-- Single broker preflight check. Any refusal permanently closes the gate for this attempt. -/
+def pilotV2BrokerStep (gate : PilotV2BrokerGate) (mode : PilotOpMode)
+    (envLive allowUnverified : Bool) (reqAttemptId reqBinding : Nat)
+    (isSubmit isLeg2 claimCurrent pricesNetOk routeClear safetyClear : Bool)
+    (now : Nat) : PilotV2BrokerGate × Bool :=
+  let deny : PilotV2BrokerGate × Bool := ({ gate with closed := true }, false)
+  if gate.closed || gate.halted || !gate.guardClear || !safetyClear ||
+      mode != .live || !envLive || allowUnverified || !routeClear || !pricesNetOk then
+    deny
+  else
+    match gate.activeGrant with
+    | none => deny
+    | some g =>
+        let idOk :=
+          match g.optIdentityUntil with
+          | none => true
+          | some u => decide (now < u)
+        let grantOk :=
+          decide (g.attemptId = gate.attemptId ∧ reqAttemptId = g.attemptId ∧
+            reqBinding = g.binding ∧ g.issuedAt ≤ now ∧ now < g.expiresAt ∧
+            now < g.start1 ∧ now < g.start2) && idOk
+        if !grantOk then deny
+        else if isSubmit && ((isLeg2 != gate.firstFilled) || !claimCurrent) then deny
+        else (gate, true)
+
+theorem pilotV2_dry_never_authorizes_or_submits
+    (gate : PilotV2BrokerGate) (mode : PilotOpMode) (envLive allowUnverified : Bool)
+    (ver : PilotPolicyVer) (schema : PlanSchema) (g : PilotV2AuthGrant)
+    (reqAid reqBind tariffExp now : Nat)
+    (isLeg2 claimCur pricesOk routeOk safetyOk : Bool)
+    (hbad : mode ≠ .live ∨ envLive = false ∨ allowUnverified = true) :
+    authorizePilotV2Grant mode envLive allowUnverified ver schema g now tariffExp = none ∧
+    (pilotV2BrokerStep gate mode envLive allowUnverified reqAid reqBind
+      true isLeg2 claimCur pricesOk routeOk safetyOk now).2 = false := by
+  cases hbad with
+  | inl hm =>
+    cases mode <;> simp_all [authorizePilotV2Grant, pilotV2BrokerStep]
+  | inr hrest =>
+    cases hrest with
+    | inl he =>
+      subst he
+      simp [authorizePilotV2Grant, pilotV2BrokerStep]
+    | inr ha =>
+      subst ha
+      simp [authorizePilotV2Grant, pilotV2BrokerStep]
+
+theorem pilotV2_v1_v2_schemas_disjoint (sc : PlanSchema) :
+    ¬ (legacyMicroAcceptsSchema sc = true ∧ pilotV2AcceptsSchema sc = true) := by
+  cases sc <;> decide
+
+theorem pilotV2_refusal_permanently_closes_gate
+    (gate : PilotV2BrokerGate) (mode : PilotOpMode) (envLive allowUnverified : Bool)
+    (reqAid reqBind now : Nat)
+    (isSubmit isLeg2 claimCur pricesOk routeOk safetyOk : Bool) :
+    ((pilotV2BrokerStep gate mode envLive allowUnverified reqAid reqBind
+        isSubmit isLeg2 claimCur pricesOk routeOk safetyOk now).2 = false →
+      (pilotV2BrokerStep gate mode envLive allowUnverified reqAid reqBind
+        isSubmit isLeg2 claimCur pricesOk routeOk safetyOk now).1.closed = true) ∧
+    (gate.closed = true →
+      pilotV2BrokerStep gate mode envLive allowUnverified reqAid reqBind
+        isSubmit isLeg2 claimCur pricesOk routeOk safetyOk now =
+      ({ gate with closed := true }, false)) := by
+  constructor
+  · intro hfail
+    unfold pilotV2BrokerStep at hfail ⊢
+    dsimp only at hfail ⊢
+    split
+    · rfl
+    · cases hgr : gate.activeGrant with
+      | none => rfl
+      | some g =>
+        simp only [hgr] at hfail ⊢
+        split
+        · rfl
+        · split
+          · rfl
+          · rename_i h1 h2 h3
+            simp only [if_neg h1, if_neg h2, if_neg h3] at hfail
+            cases hfail
+  · intro hcl
+    simp [pilotV2BrokerStep, hcl]
+
+theorem pilotV2_submit_requires_exact_bound_grant_and_claim
+    (gate : PilotV2BrokerGate) (mode : PilotOpMode) (envLive allowUnverified : Bool)
+    (reqAid reqBind now : Nat)
+    (isLeg2 claimCur pricesOk routeOk safetyOk : Bool)
+    (hok : (pilotV2BrokerStep gate mode envLive allowUnverified reqAid reqBind
+      true isLeg2 claimCur pricesOk routeOk safetyOk now).2 = true) :
+    mode = .live ∧ envLive = true ∧ allowUnverified = false ∧
+    gate.halted = false ∧ gate.guardClear = true ∧
+    claimCur = true ∧ pricesOk = true ∧ routeOk = true ∧ safetyOk = true ∧
+    isLeg2 = gate.firstFilled ∧
+    ∃ g, gate.activeGrant = some g ∧ g.attemptId = gate.attemptId ∧
+      reqAid = g.attemptId ∧ reqBind = g.binding ∧
+      g.issuedAt ≤ now ∧ now < g.expiresAt ∧ now < g.start1 ∧ now < g.start2 ∧
+      (∀ u, g.optIdentityUntil = some u → now < u) := by
+  unfold pilotV2BrokerStep at hok
+  dsimp only at hok
+  split at hok
+  · cases hok
+  · rename_i hok_pre
+    have hcl : gate.closed = false := by
+      cases h : gate.closed <;> simp_all
+    have hh : gate.halted = false := by
+      cases h : gate.halted <;> simp_all
+    have hg : gate.guardClear = true := by
+      cases h : gate.guardClear <;> simp_all
+    have hs : safetyOk = true := by
+      cases h : safetyOk <;> simp_all
+    have hm : mode = .live := by
+      cases mode <;> simp_all
+    have he : envLive = true := by
+      cases h : envLive <;> simp_all
+    have ha : allowUnverified = false := by
+      cases h : allowUnverified <;> simp_all
+    have hr : routeOk = true := by
+      cases h : routeOk <;> simp_all
+    have hp : pricesOk = true := by
+      cases h : pricesOk <;> simp_all
+    cases hgr : gate.activeGrant with
+    | none => simp [hgr] at hok
+    | some g =>
+      simp only [hgr] at hok
+      split at hok
+      · cases hok
+      · rename_i hgrant_not_false
+        split at hok
+        · cases hok
+        · rename_i hsub_not_true
+          have hgrant_ok :
+              (decide (g.attemptId = gate.attemptId ∧ reqAid = g.attemptId ∧
+                reqBind = g.binding ∧ g.issuedAt ≤ now ∧ now < g.expiresAt ∧
+                now < g.start1 ∧ now < g.start2) &&
+              (match g.optIdentityUntil with | none => true | some u => decide (now < u))) = true := by
+            cases hgo : (decide (g.attemptId = gate.attemptId ∧ reqAid = g.attemptId ∧
+                reqBind = g.binding ∧ g.issuedAt ≤ now ∧ now < g.expiresAt ∧
+                now < g.start1 ∧ now < g.start2) &&
+              (match g.optIdentityUntil with | none => true | some u => decide (now < u))) <;>
+              simp_all
+          have ⟨hleg_eq, hcl_eq⟩ : isLeg2 = gate.firstFilled ∧ claimCur = true := by
+            cases h1 : isLeg2 <;> cases h2 : gate.firstFilled <;> cases h3 : claimCur <;>
+              simp_all
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hgrant_ok
+          have ⟨⟨hgaid, hraid, hrb, hiss, hexp, hs1, hs2⟩, hidu⟩ := hgrant_ok
+          refine ⟨hm, he, ha, hh, hg, hcl_eq, hp, hr, hs,
+            hleg_eq, g, rfl, hgaid, hraid, hrb, hiss, hexp, hs1, hs2, ?_⟩
+          intro u hu
+          rw [hu] at hidu
+          exact of_decide_eq_true hidu
+
+theorem pilotV2_halt_or_guard_loss_blocks_submit
+    (gate : PilotV2BrokerGate) (mode : PilotOpMode) (envLive allowUnverified : Bool)
+    (reqAid reqBind now : Nat)
+    (isSubmit isLeg2 claimCur pricesOk routeOk safetyOk : Bool)
+    (hbad : gate.halted = true ∨ gate.guardClear = false ∨ safetyOk = false) :
+    pilotV2BrokerStep gate mode envLive allowUnverified reqAid reqBind
+      isSubmit isLeg2 claimCur pricesOk routeOk safetyOk now =
+    ({ gate with closed := true }, false) := by
+  cases hbad with
+  | inl hh => simp [pilotV2BrokerStep, hh]
+  | inr hrest =>
+    cases hrest with
+    | inl hg => simp [pilotV2BrokerStep, hg]
+    | inr hs => simp [pilotV2BrokerStep, hs]
+
+theorem pilotV2_automatic_stop_preserves_owner_preflight
+    (gate : PilotV2BrokerGate) (mode : PilotOpMode) (envLive allowUnverified : Bool)
+    (reqBind now : Nat) (isSubmit isLeg2 claimCur pricesOk routeOk safetyOk : Bool) :
+    pilotV2BrokerStep {gate with
+      guardClear := pilotV2GuardAllows false false false (some gate.attemptId) gate.attemptId}
+      mode envLive allowUnverified gate.attemptId reqBind
+      isSubmit isLeg2 claimCur pricesOk routeOk safetyOk now =
+    pilotV2BrokerStep {gate with guardClear := true} mode envLive allowUnverified gate.attemptId reqBind
+      isSubmit isLeg2 claimCur pricesOk routeOk safetyOk now := by
+  simp [pilotV2GuardAllows]
+
 end Surebet.ExecutionStateMachine
 
 /-! ## Axiom Verification (`#print axioms` for every public theorem) -/
@@ -5064,3 +5602,17 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.confirmLeg1_applies_submit_activation
 #print axioms Surebet.ExecutionStateMachine.durable_dry_mark_requires_other_attempt
 #print axioms Surebet.ExecutionStateMachine.off_halted_remain_rejected
+#print axioms Surebet.ExecutionStateMachine.pilotV2_admits_without_revalidation_witness
+#print axioms Surebet.ExecutionStateMachine.pilotV2_score_ge_60_and_no_conflict
+#print axioms Surebet.ExecutionStateMachine.pilotV2_no_quote_age_but_kickoff_and_clock_ahead_apply
+#print axioms Surebet.ExecutionStateMachine.pilotV2_first_press_enforces_kickoff_and_5s_reserve
+#print axioms Surebet.ExecutionStateMachine.pilotV2_second_press_no_15s_enforces_reread_kickoff_5s_reserve
+#print axioms Surebet.ExecutionStateMachine.pilotV2_no_15s_cap_but_reread_and_reserve_witness
+#print axioms Surebet.ExecutionStateMachine.pilotV2_dry_never_authorizes_or_submits
+#print axioms Surebet.ExecutionStateMachine.pilotV2_v1_v2_schemas_disjoint
+#print axioms Surebet.ExecutionStateMachine.pilotV2_refusal_permanently_closes_gate
+#print axioms Surebet.ExecutionStateMachine.pilotV2_submit_requires_exact_bound_grant_and_claim
+#print axioms Surebet.ExecutionStateMachine.pilotV2_halt_or_guard_loss_blocks_submit
+#print axioms Surebet.ExecutionStateMachine.pilotV2_guard_stopped_iff_committed_continuation
+#print axioms Surebet.ExecutionStateMachine.pilotV2_emergency_blocks_even_committed
+#print axioms Surebet.ExecutionStateMachine.pilotV2_automatic_stop_preserves_owner_preflight

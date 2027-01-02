@@ -9,13 +9,15 @@ Machine-verified Lean 4 (`leanprover/lean4:v4.14.0`, pure `Init` only) formal pr
 | `formal/lean/lean-toolchain` | Pinned Lean 4 toolchain (`leanprover/lean4:v4.14.0`). |
 | `formal/lean/lakefile.toml` | Lake package manifest (`SurebetFormal`, 6 roots: `ArbPartition`, `WholeEuroAlloc`, `LedgerInvariants`, `SubsetIdentity`, `ExecutionStateMachine`, `ArbPartitionR19`). |
 | `formal/lean/ArbPartition.lean` | Domain 1 Lean 4 proofs — exact rational arbitrage iff, market outcome partitions, settlement monotonicity (**45** public + **26** private theorems). |
-| `formal/lean/WholeEuroAlloc.lean` | Domény 2 a 3: centová podlaha, kroky, dominancia mriežky, hranice druhej nohy, storno a minimax (**26** verejných + **27** súkromných viet). `fixed_leg1_capped_floor_cent_iff` vyžaduje oba stropy druhej nohy a po zaokrúhlení nadol aspoň cent v oboch scenároch. |
+| `formal/lean/WholeEuroAlloc.lean` | Domény 2 a 3: centová podlaha, kroky, dominancia mriežky, hranice druhej nohy, storno a minimax (**40** verejných + **28** súkromných viet). `fixed_leg1_capped_floor_cent_iff` vyžaduje oba stropy druhej nohy a po zaokrúhlení nadol aspoň cent v oboch scenároch. |
 | `formal/lean/LedgerInvariants.lean` | Domain 4 — BetTracker conservation, reversal, idempotency, limits, unknown-state safety, match exposure symmetry, plus Section 6 `pilot_ledger` exposure caps, crash recovery between legs, `AMBIGUOUS_SUBMIT`, exact full versus partial fills, settlement matrix and bounded cancel recovery for the exact parent ticket / HALT. |
 | `formal/lean/SubsetIdentity.lean` | Doména 5 – R18 (`fxv1`): triplety, expirácia, revokácia, orientácia, podmnožiny pri výpadku a rotácii ID, ochrana pred pridaním cudzieho člena a falšovaním. Konflikt dvoch skupín, krajín alebo hier vedie k HOLD (**45** verejných + **15** súkromných viet, **45** `#print axioms`). |
 | `formal/lean/ExecutionStateMachine.lean` | Domain 6 — Phase B 16-state execution machine plus Section 8 (`SYNOTtip` leg-2-only, 6-SK capabilities and re-checking Leg 1 protection without extending its deadline), Section 9 (strict `LIVE` / `PHASE_B_LIVE_EXECUTION` isolation from `allow_unverified_pilot`), and Section 10 (ownership-verified clearing; durable marks only from another DRY attempt in DRY mode). |
 | `formal/lean/ArbPartitionR19.lean` | Domain 7 Lean 4 proofs — R19 market-family partition completeness (`n`-way reciprocal portfolios, same-scope combos, Odd/Even, countable non-goal/team/period Totals & AH, esports BO3/BO5 `maps`/`map_k`, basketball `pts_ah`/`1h_pts_ah`/`q1_pts_ah`, soccer `dc` vs `ah` equivalence & `dc 12` impossibility) + 15 exact-rational false-arb counterexamples (**66** public + **33** private = **99** theorems, **66** `#print axioms`). |
 | `formal/verify/run_all.py` | Unified runner executing all 6 adversarial Python/Node verifiers (including integrated R34b–R35 suites from `verify_pilot_r35.py`). |
 | `formal/verify/verify_pilot_r35.py` | Standalone & integrated differential verifier against `surebet/execution/` and `phaseb-exec-broker`. `--strict-upstream` also fails on tracked findings; `--spec-only` tests the Python model without the runtime. Neither substitutes for checking the Lean proofs. |
+| `formal/verify/verify_pilot_v2.py` | Standalone & integrated differential verifier for supplementary Pilot v2 (`pilot_policy/v2`) invariants across `live_policy`, `pilot_settlement`, `policy`, `state_machine`, `storno`, `pilot_micro`, `pilot_store`, `pilot_ledger`, and `pilot-broker/financial_preflight.py`. `--spec-only` runs pure reference checks without `surebet.*` imports. |
+| `formal/verify/test_pilot_v2.py` | Offline unit & mutation test suite for `verify_pilot_v2.py` (pure models, mutation detection, `--spec-only`, and direct-import CLI). |
 | `formal/verify/verify_arb_partition.py` | Domain 1 adversarial verifier (**103,497** checks against `surebet/arbitrage.py`, `surebet/settlement*.py`). |
 | `formal/verify/verify_whole_euro_alloc.py` | Domény 2 a 3 (**52 008** prípadov: `allocation.py`, `execution.js`, `assisted.js`, `telegram_calc.py`, `owner_stake.py`, `arb.py`). Sada `1E` porovnáva interval s priamym výpočtom v centoch a výsledkami `allocate` a `verify_fixed`. Pri dodaných účtoch musí mať každá noha kladné celočíselné `rules.stake_max` aj `max_minor`. Chýbajúci alebo neplatný údaj zodpovedá `none` v Leane; typy kontroluje Python. |
 | `formal/verify/verify_ledger_invariants.py` | Domain 4 + R35-2 adversarial state-machine verifier against real SQLite BetTracker v1/v2 & `pilot_ledger`, including interrupted refund replay. |
@@ -89,6 +91,23 @@ python3 -m surebet.tests
 ```
 
 > Note: `verify_whole_euro_alloc.py` executes `surebet/inspector/static/execution.js` and `assisted.js` via local `node`. `verify_execution_state_machine.py` loads `surebet/execution/` directly when present or cleanly from `git archive 31c16774` into an auto-cleaned temporary directory. `run_all.py` automatically resolves `TMPDIR` symlinks (macOS `/var -> /private/var`) and runs from the repository root regardless of the caller's working directory.
+
+## Doplnkové formálne dôkazy pre Pilot v2 (`pilot_policy/v2`)
+
+Všetkých **6** modulov v `lakefile.toml`, **6** sád v `run_all.py` a všetky pôvodné vety zostávajú nedotknuté (bez oslabenia). Doplnkové vety (`Init` only) sú pridané do troch existujúcich modulov a napojené do `verify_execution_state_machine.py` a `verify_ledger_invariants.py` (pri dostupnom `verify_pilot_v2.py`):
+
+- `WholeEuroAlloc.lean` (+5 verejných viet, celkom **40**): zúženie politiky (`pilotV2_policy_only_narrows`), stropy 25 EUR spolu / 24 EUR na nohu / 25 EUR strata pokusu vrátane nákladov (`pilotV2_stakes_bounds`), presná podlaha čistého výnosu 1 % / 100 bp (`pilotV2_net_roi_floor_exact`), veto chýbajúcich nákladov (`pilotV2_missing_costs_always_vetoed`) a hraničný svedok (`pilotV2_attempt_loss_and_roi_boundary_witness`).
+- `ExecutionStateMachine.lean` (sekcia 11, celkom **151** verejných viet): identita ≥ 60 bez tvrdého rozporu a čakania na revalidáciu, výkop `now < start`, nové čítanie pred podaním a rezerva storna **5 s**. Izolácia `DRY_RUN`, schémy v1/v2 a trvalé uzavretie brány pri odmietnutí. Po automatickom STOP môže pokračovať iba vlastník prijatého pokusu so všetkými kontrolami. Núdzový STOP a HALT blokujú aj jeho podanie.
+- `LedgerInvariants.lean` (sekcia 7, celkom **114** verejných viet): opakovateľné rezervácie iba po preukázanom ukončení, zostatok poplatkov otvorenej nohy po čiastočnom vyrovnaní, deaktivácia LIVE po `FAILED`, denný limit **3** tikety na stávkovku a trvalý `HALT` / blokovanie pri `AMBIGUOUS_SUBMIT`, overfille alebo páde.
+- Overenie: `python3 -B formal/verify/verify_pilot_v2.py --spec-only`, `python3 -B formal/verify/verify_pilot_v2.py` a `python3 -B -m unittest formal.verify.test_pilot_v2` (spúšťané izolovane z temp cwd s `PHASE_B_LIVE_EXECUTION=0`).
+
+### Čo zostáva nedokázané (Pilot v2)
+
+1. **Prepojenie služieb:** formálny model predpokladá správne rozpoznanie vlastníka a konca dobehu. Skutočný prenos potvrdenia, prístupové práva a poradie služieb vyžadujú samostatné overenie.
+2. **Stávkovky a 5 s rezerva storna:** `PILOT_V2_STORNO_RESERVE_S = 5` je predpoklad modelu, nie garantované SLA kancelárie. Lean neoveruje reálne správanie DOM, CDP, siete ani doručenie kliknutia.
+3. **Hostiteľská infraštruktúra:** fyzika OS, SQLite/WAL na disku, systemd, hodiny ani root-owned súbory či kill-switch skript nie sú formálne dokázané (v testoch sú izolovane mockované).
+4. **Časové zmeny a súbeh:** prechody letného/zimného času (23/25 h DST) a súbežné pády viacerých procesov nad SQLite sú testované offline v Pythone, nie formálne dokázané v Leane.
+5. **Sémantika zhody pri skóre ≥ 60:** pri `pilot_policy/v2` sú chýbajúce dôkazy a neoverená identita vedené ako varovania; dôkazy garantujú iba zamietnutie skóre < 60, zneplatnených kandidátov a tvrdých rozporov, nie sémantickú správnosť párovania ani pravidiel vyhodnotenia.
 
 ## Verified R35 Totals (`feat/neon-r35-lean-formal-proofs`)
 

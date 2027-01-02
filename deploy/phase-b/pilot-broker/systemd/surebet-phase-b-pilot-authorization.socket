@@ -1,0 +1,12 @@
+[Unit]
+Description=Read-only pilot reservation checks for the execution broker
+StopWhenUnneeded=yes
+
+[Socket]
+ListenStream=/run/surebet-phase-b-pilot-authorization.sock
+SocketUser=root
+SocketGroup=surebet-exec
+SocketMode=0660
+Backlog=8
+FlushPending=yes
+RemoveOnStop=yes

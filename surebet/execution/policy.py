@@ -19,7 +19,7 @@ from fractions import Fraction
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import settlement_gate
+from . import pilot_settlement, settlement_gate
 from .calculator import (
     _fraction_floor_decimal_4,
     parse_price_fraction,
@@ -727,7 +727,8 @@ def evaluate_pilot_policy(policy: ExecutionPolicy, legs: Sequence[LegQuote], now
     is_live means in-play and cannot identify real-money execution.
     """
     event = kwargs.get("event")
-    if not isinstance(event, Mapping) or "settlement_proof" not in event:
+    if not isinstance(event, Mapping) or ("settlement_proof" not in event
+                                         and not pilot_settlement.is_v2(event.get("pilot_plan"))):
         kwargs.setdefault("settlement_proof", None)
     return evaluate_policy(policy, legs, now_ts, **kwargs)
 
@@ -736,7 +737,8 @@ def _pilot_settlement_risks(legs, event, proof, completed, postponement, status)
     row = event if isinstance(event, Mapping) else {}
     revalidation = row.get("revalidation")
     if (proof is _LEGACY and "settlement_proof" not in row and "settlement_risk_codes" not in row
-            and "pilot" not in row and not (isinstance(revalidation, Mapping) and "pilot" in revalidation)):
+            and "pilot" not in row and "pilot_plan" not in row
+            and not (isinstance(revalidation, Mapping) and "pilot" in revalidation)):
         return ()  # Old R16/R18 and replay; never a pilot authorization.
     codes = []
     if proof is not _LEGACY and "settlement_proof" in row:
@@ -769,6 +771,30 @@ def _pilot_settlement_risks(legs, event, proof, completed, postponement, status)
         if value is not None and value not in ("compatible", "verified"):
             codes.append("settlement_completion_incompatible" if value == "incompatible" else "settlement_risk_unknown")
     return tuple(dict.fromkeys(codes))
+
+
+def _v2_issues(plan, event, legs, stakes, now, identity_verified, proof, completed, status, postponement, tiers):
+    """Validate the original observations independently of the caller's policy flags."""
+    codes = pilot_settlement.risks(plan, quotes=legs, stakes=stakes)
+    if codes:
+        return [PolicyIssue(c, "Invalid pilot evidence") for c in codes], []
+    blocks, warnings = [], []
+    if (proof is not _LEGACY or pilot_settlement.event_conflict(event, plan)
+            or event.get("sport") != plan["sport"] or identity_verified is not plan["identity_verified"]
+            or completed is not None and completed != (plan["settlement_completed"] or
+                                                       (plan["settlement_tiers"] or {}).get("completed") or "unverified")
+            or status is not None and status != plan["settlement_status"]
+            or tiers is not None and tiers != plan["settlement_tiers"]
+            or postponement is not None and postponement != (plan["settlement_tiers"] or {}).get("postponement")):
+        blocks.append(PolicyIssue("pilot_evidence_conflict", "Conflicting pilot observations"))
+    if plan["identity_valid_until"] is not None and now >= plan["identity_valid_until"]:
+        blocks.append(PolicyIssue("identity_expired", "Identity expired before submission"))
+    if event.get("start") is not None and (not _is_finite_num(event["start"]) or now >= event["start"]):
+        blocks.append(PolicyIssue("event_already_started", "Invalid or elapsed event start"))
+    if not identity_verified:
+        warnings.append(PolicyIssue("identity_unverified", "Identity is scored but unverified"))
+    warnings.extend(PolicyIssue(c, "Settlement risk") for c in pilot_settlement.warnings(plan))
+    return blocks, warnings
 
 
 def _settlement_label(value: object) -> str | None:
@@ -845,7 +871,15 @@ def evaluate_policy(
     if is_live or any(leg.is_live for leg in legs):
         blocks.append(PolicyIssue("live_not_allowed", "PREMATCH execution policy rejects LIVE markets"))
 
-    if policy.require_verified_identity and identity_verified is not True:
+    plan = event.get("pilot_plan") if isinstance(event, Mapping) else None
+    v2 = pilot_settlement.is_v2(plan)
+    if v2:
+        issues, notices = _v2_issues(plan, event, legs, stakes_cents, norm_now_ts, identity_verified,
+                                     settlement_proof, settlement_completed, settlement_status,
+                                     settlement_postponement, settlement_tiers)
+        blocks.extend(issues)
+        warnings.extend(notices)
+    elif policy.require_verified_identity and identity_verified is not True:
         blocks.append(
             PolicyIssue(
                 "identity_unverified",
@@ -939,7 +973,7 @@ def evaluate_policy(
                 },
             )
         )
-    elif policy.require_verified_completed_settlement:
+    elif not v2 and policy.require_verified_completed_settlement:
         if sc_conflict or sc_norm != "verified":
             blocks.append(
                 PolicyIssue(
@@ -960,7 +994,7 @@ def evaluate_policy(
                 )
             )
 
-    pilot_risks = _pilot_settlement_risks(legs, event, settlement_proof, sc_norm, sp_norm, eff_status)
+    pilot_risks = () if v2 else _pilot_settlement_risks(legs, event, settlement_proof, sc_norm, sp_norm, eff_status)
     # R41: differences are informational only for the historical non-pilot policy.
     if sp_direct == "incompatible" or sp_from_tiers == "incompatible":
         requires_review = True
@@ -974,7 +1008,7 @@ def evaluate_policy(
                 },
             )
         )
-    elif postp_explicit or policy.require_verified_postponement_settlement:
+    elif not v2 and (postp_explicit or policy.require_verified_postponement_settlement):
         postp_verified = (sp_norm == "verified") and not sp_conflict and tiers_valid
         if not postp_verified:
             is_different = sp_direct == "different" or sp_from_tiers == "different"
@@ -1373,6 +1407,8 @@ def evaluate_policy(
 
     for idx in remaining_indices:
         leg = legs[idx]
+        if v2 and leg.confirmed_at is None:
+            continue  # No publication required. The post-fill hedge read is enforced separately.
         d_conf = _to_exact_decimal(leg.confirmed_at) if leg.confirmed_at is not None else None
         if d_conf is None:
             blocks.append(
@@ -1384,6 +1420,8 @@ def evaluate_policy(
             blocks.append(
                 PolicyIssue("freshness_clock_ahead", "Quote confirmation timestamp is ahead of clock", {"leg": idx, "delta_sec": float(d_delta)})
             )
+            continue
+        if v2:
             continue
         d_age = d_delta if d_delta > 0 else Decimal(0)
         if d_age > d_age_limit:

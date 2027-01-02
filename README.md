@@ -30,6 +30,8 @@ Pravidlá práce pre ľudí aj agentov sú v [AGENTS.md](AGENTS.md); ten má pre
 - [Integrácia a offline dôkazy](docs/bookmakers/) podľa kľúča; niektoré balíky majú dokumenty priamo pri adaptéri. Prevádzkové poznámky sú v `docs/<Bookmaker>/`, párovanie v `docs/Matching/`.
 - prevádzka: [docs/Operations/](docs/Operations/), [deploy/production/README.md](deploy/production/README.md)
   (nasadené revízie, `pull.sh`, ovládanie zberu z panelu)
+- [Pilot v2](deploy/phase-b/README.md#pilot-v2): DRY-RUN, obmedzenia LIVE a postup nasadenia.
+  [Kontroly pred zlúčením](surebet/execution/AGENTS.md#3-required-checks) bežia offline.
 - graf architektúry: `graphify update .` → `graphify-out/` (lokálne, mimo gitu)
 
 ## Vývoj

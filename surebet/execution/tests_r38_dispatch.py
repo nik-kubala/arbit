@@ -348,7 +348,8 @@ class DispatchTests(unittest.TestCase):
     def test_engine_pins_mode_and_rechecks_after_blocked_live_preflight(self):
         clock = [NOW]
         root = self.enterContext(tempfile.TemporaryDirectory())
-        engine, store, journal, *_ = _setup_live_engine(root, now_ref=clock)
+        engine, store, journal, _, _, ledger = _setup_live_engine(root, now_ref=clock)
+        self.addCleanup(ledger.close)
         self.addCleanup(store.close)
         self.addCleanup(journal.close)
         reserve = self.enterContext(patch.object(store, "reserve_attempt", side_effect=AssertionError("reserved")))
@@ -393,7 +394,8 @@ class DispatchTests(unittest.TestCase):
     def test_explicit_replay_time_is_used_after_preflight(self):
         clock = [NOW]
         root = self.enterContext(tempfile.TemporaryDirectory())
-        engine, store, journal, *_ = _setup_live_engine(root, now_ref=clock)
+        engine, store, journal, _, _, ledger = _setup_live_engine(root, now_ref=clock)
+        self.addCleanup(ledger.close)
         self.addCleanup(store.close)
         self.addCleanup(journal.close)
         disp = PilotArbDispatcher(engine, clock=lambda: clock[0])

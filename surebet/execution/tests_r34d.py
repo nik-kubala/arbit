@@ -155,7 +155,8 @@ class RestartTests(unittest.TestCase):
                     return SimpleNamespace(ok=True)
                 tg = SimpleNamespace(notify_session_vnc_required=delivered)
                 bridge = _Bridge(GUEST)
-                with patch.dict("os.environ", {"PHASE_B_LIVE_EXECUTION": "1"}):
+                # Only the in-memory simulator is armed. The process master stays off.
+                with patch.object(self.store, "_env", {"PHASE_B_LIVE_EXECUTION": "1"}):
                     self.store.update_config({"dry_run": False, "live_enabled": True}, now_ts=NOW)
                     if reason == "auto_relogin_outcome_unknown":
                         # The interruption happens after arming. A pending attempt blocks re-arming.

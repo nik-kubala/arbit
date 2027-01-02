@@ -50,7 +50,7 @@ class BrokerFinancial(unittest.TestCase):
         self.assertTrue(hasattr(broker, "financial_preflight"), "missing broker preflight")
         fp = broker.financial_preflight
         self.now = 110.
-        self.mem = 12 * 1024 * 1024
+        self.mem = 9 * 1024 * 1024
         self.routes = {"fortuna", "nike"}
         self.clear = True
         self.revision = "a" * 40
@@ -124,7 +124,8 @@ class BrokerFinancial(unittest.TestCase):
                 self.assertEqual(h._run_bookmaker_op.called, change == {})
 
     def _socket_attempt(self, fault=None, *, interrupt=None, root=None, instrument=None, admission_delay=0,
-                        arm_with_engine=False):
+                        arm_with_engine=False, pilot_costs=None, rehearsal=False, prices=("2.10", "2.15"),
+                        candidate=None):
         from . import tests_pilot_warm_parallel as warm
         from .tests_pilot_engine import T0, _test_ledger
         from .adapters import submit_trace
@@ -150,14 +151,46 @@ class BrokerFinancial(unittest.TestCase):
         if root is None:
             root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.source.pilot_path = root / "state"
+        if pilot_costs is not None:
+            import json
+            from .pilot_contracts import PILOT_POLICY_V2
+            opp = replace(opp, legs=tuple(replace(leg, price=Decimal(price), confirmed_at=None,
+                                                 observed_at=entry - 200) for leg, price in zip(opp.legs, prices)))
+            opp = replace(opp, identity_verified=False, identity_status="diagnostic",
+                          settlement_proof=None, settlement_status="unknown", settlement="unknown",
+                          settlement_completed=None, extra=dict(opp.extra, pilot_policy=PILOT_POLICY_V2,
+                                                               identity_score=60))
+            costs = root / "pilot-costs.json"
+            costs.write_text(json.dumps(dict(schema="pilot_cost_table/v2", entries=[pilot_costs])))
+            costs.chmod(0o600)
+            self.enterContext(patch.multiple(broker.financial_preflight, PILOT_COSTS_FILE=costs,
+                                             OWNER_UID=os.getuid(), _guard_clear=lambda: self.clear))
+            self.enterContext(patch.object(broker, "_local_authority", return_value=None))
+            self.enterContext(patch("surebet.execution.pilot_engine.generate_attempt_id", return_value=A))
 
         lab = self
         self.contracts = []
         self.presses = []
+        self.rereads = []
         self.reached = []
         self.queries = []
 
         class Observed(warm._FakeWarmAdapter):
+            history_reread_verified = fault != "no_reread_capability"
+
+            def reread_accepted_ticket(self, request, **_):
+                from .readers.accepted_ticket_reread import verify_accepted_ticket_reread
+                lab.rereads.append(self.bookmaker)
+                index = len(lab.rereads)
+                row = dict(self.archived, proof_ref=f"independent-history-{index}", observed_at=lab.now)
+                if fault == f"reread_mismatch{index}":
+                    row["ticket_id"] = "other"
+                if fault == f"reread_replay{index}":
+                    row = self.archived
+                if fault == f"reread_fails{index}":
+                    raise OSError
+                return verify_accepted_ticket_reread(request, history_receipts=[row], received_at=lab.now)
+
             def observed(self, result):
                 native = "fortuna-fix-1" if self.bookmaker == "FortunaSK" else "nike-fix-1"
                 self._last_owned_prepared = replace(result, _leg_identity=SimpleNamespace(event_id=native),
@@ -222,6 +255,7 @@ class BrokerFinancial(unittest.TestCase):
                                    accepted_stake_cents=None, accepted_odds=None, accepted_at=None,
                                    storno_deadline_at=None, storno_activated=None, storno_window_seconds=None)
                 if self.bookmaker == "NikeSK":
+                    self.archived = sub.provider_receipts[0].copy()
                     return sub
                 row = dict(schema="provider_receipt/v1", bookmaker="FortunaSK", leg=1, fixture="fortuna-fix-1",
                            market_id="fortuna-mkt-1", selection_id="fortuna-sel-1", outcome="over",
@@ -229,6 +263,7 @@ class BrokerFinancial(unittest.TestCase):
                            provider_at=T0, observed_at=T0, ticket_id="TKT-FortunaSK-001",
                            accepted_cents=sub.accepted_stake_cents, accepted_odds="2.10", accepted_at=T0,
                            storno_activated=True, ticket_storno_deadline_at=T0+7)
+                self.archived = row.copy()
                 if fault and fault.startswith("history") and not fault.endswith("2"):
                     self.history = row
                     return replace(sub, status=AdapterSubmitStatus.UNCERTAIN, provider_receipts=(),
@@ -295,14 +330,20 @@ class BrokerFinancial(unittest.TestCase):
             def recheck_prepared_leg(self, *args, **kwargs):
                 return self.observed(super().recheck_prepared_leg(*args, **kwargs))
 
-        adapters = {book: Observed(book, live_odds=odds) for book, odds in zip(self.pair, ("2.10", "2.15"))}
+        adapters = {book: Observed(book, live_odds=odds) for book, odds in zip(self.pair, prices)}
         if fault == "unknown":
             adapters[self.pair[1]].balance_minor = None
         launch = warm.TestPilotWarmParallelAndWaterfall()._make_slot_launcher(root, adapters)
         pool = broker._WarmBrowserPoolManager(profiles_dir=root, proxy_config="", slot_launcher=launch, warm_stagger_sec=0)
         pool.check_host_guard = Mock(return_value=(True, "", ""))
-        env = {"PHASE_B_LIVE_EXECUTION": "1"}
+        env = {"PHASE_B_LIVE_EXECUTION": "0" if rehearsal else "1"}
+        if pilot_costs is not None:
+            env[broker.financial_preflight.PILOT_DB_ENV] = str(self.source.pilot_path.resolve())
         h = broker.ExecBrokerHandler(browser_manager=pool, lock_file="", audit_dir=root / "audit", env=env)
+        if pilot_costs is not None:
+            # The simulated pair is provisioned. The actual slot is checked again after preparation.
+            h._pilot_pair_ready = lambda pair: tuple(pair) == tuple(self.pair)
+            h._pilot_route_clear = lambda book, browser: book in self.pair
         self.addCleanup(h.cleanup_all)
         store = self.enterContext(warm.PilotStore(root / "state", env=env, clock=lambda: T0))
         journal = self.enterContext(warm.ExecutionJournal(root / "journal"))
@@ -311,7 +352,11 @@ class BrokerFinancial(unittest.TestCase):
         for book in self.pair:
             policy["books"][book]["max_eur"] = 2
         store.set_live_policy(policy)
-        if not arm_with_engine and fault not in ("enable_missing", "enable_ok", "enable_offline"):
+        if pilot_costs is not None:
+            store.update_config({"pilot_policy": PILOT_POLICY_V2})
+        if rehearsal:
+            store.update_config({"mode": "dry_run"})
+        elif not arm_with_engine and fault not in ("enable_missing", "enable_ok", "enable_offline"):
             store.update_config({"mode": "live"}, now_ts=T0, env=env)
         ledger, bridge = _test_ledger(root, lambda: self.now)
         self.addCleanup(ledger.close)
@@ -372,7 +417,13 @@ class BrokerFinancial(unittest.TestCase):
                 return call(payload, **kwargs)
             client.call = disconnect
 
-        def claim(_):
+        def claim(_, *, guard_drain=False):
+            if fault == "collector_offline":
+                # Only this booked attempt may use the retained evidence after collection stops.
+                if guard_drain:
+                    self.reached.append("drain_proof")
+                    return not self.clear and store.get_config().active_attempt_id == A
+                return self.clear
             if fault == "withdraw_before_rpc":
                 return not journal.list_intents(f"pilot-{A}")
             if fault == "withdraw_after_fill" and self.presses:
@@ -386,7 +437,15 @@ class BrokerFinancial(unittest.TestCase):
                     or fault == "stop_at_proof" and len(self.contracts) == 2)
 
         kwargs = {"dispatch_stopped": stopped} if fault in ("dispatch_stop", "stop_at_proof") else {}
-        result = engine.execute_opportunity(opp, now_ts=entry, dispatch_claim=claim, **kwargs)
+        if candidate is not None:
+            from .pilot_exec_bridge import PilotArbDispatcher
+            row, seq, current = candidate
+            dispatcher = PilotArbDispatcher(engine, clock=lambda: self.now)
+            self.addCleanup(dispatcher.stop)
+            dispatcher.notify_opportunities([row], snapshot_seq=seq, is_current=current)
+            result = dispatcher.process_batch([row], now_ts=entry, snapshot_seq=seq, is_current=current)
+        else:
+            result = engine.execute_opportunity(opp, now_ts=entry, dispatch_claim=claim, **kwargs)
         self.pending = store.pending_submits()
         return result, journal, adapters
 

@@ -1,12 +1,8 @@
 # Surebet Phase B — Izolovaný nasadzovací blueprint pre `proxmox2`
 
-> **STAV: 100 % OFFLINE / NEAKTÍVNE.**
-> Tento adresár obsahuje výhradne pripravený blueprint, provisioning skripty, `systemd` šablóny, preflight stráže a offline verifikačnú sadu.
-> - **Nie je nasadený na `proxmox2`.**
-> - **Žiadna služba nie je zapnutá (`disabled` / bez `[Install]`).**
-> - **`PHASE_B_LIVE_EXECUTION=0` je natvrdo vypnuté** v šablóne aj v `systemd` jednotke.
-> - **Nie je prepojený s produkčným Inspectorom, Scannerom ani prefill routami.**
-> - Aktivácia živej prevádzky vyžaduje samostatný budúci sign-off vlastníka projektu a dokončený živý adaptér.
+> **OFFLINE postup pre operátorov a vývojárov.** Šablóny majú `PHASE_B_LIVE_EXECUTION=0`.
+> Po štarte nechaj aj `live_enabled=0`. Stav hostiteľa over samostatne.
+> Inštalácia, úspešný preflight ani štart socketu nedávajú súhlas na podanie.
 
 ---
 
@@ -16,13 +12,14 @@
 |---|---|
 | `provision-phase-b.sh` | Idempotentná príprava izolovaného účtu `surebet-exec`, adresárov (`0750`/`0700`), skriptov a `systemd` šablón. Predvolený režim je `--dry-run`; zmeny na serveri vyžadujú explicitné `--apply` ako `root`. |
 | `systemd/surebet-phase-b.slice` | Vyhradený cgroup slice pre celý Phase B stack: `MemoryHigh=3584M`, `MemoryMax=4G`, `MemorySwapMax=0`, `CPUWeight=10`, `IOWeight=10`, `TasksMax=1024` (zámerne **bez** `CPUQuota=`). |
-| `systemd/surebet-phase-b-exec.service` | Hlavná služba exekúcie (bez `[Install]`, `Restart=no`, `User=surebet-exec`, `Nice=10`, `CPUWeight=10`, `IOWeight=10`, `Environment=PHASE_B_LIVE_EXECUTION=0`, väzba na `surebet-server-collection-guard.service` a plný `systemd` sandbox). |
+| `systemd/surebet-phase-b-exec.service` | Staršia jednorazová kontrola (`Type=oneshot`, `--preflight-only`). Nespúšťa adaptér ani brokera. |
+| `pilot-broker/phaseb-exec-broker` | Samostatný RPC broker pilota aktivovaný cez `surebet-phase-b-exec-broker.socket`. Správa cez `phaseb-exec-units`. |
 | `systemd/surebet-phase-b-xvfb.service` | On-demand `Xvfb` displej `:99` so `StopWhenUnneeded=yes`, `BindsTo=surebet-server-collection-guard.service`, `Nice=10` (0 RAM v nečinnosti). |
 | `systemd/surebet-phase-b-vnc.service` | On-demand `x11vnc` výhradne na `127.0.0.1:5999` cez SSH tunel s povinným `-rfbauth`, `-forever -shared -timeout 300`, `RuntimeMaxSec=1800`, `BindsTo=surebet-server-collection-guard.service`, `Nice=10` a jadrovým `IPAddressDeny=any` + `IPAddressAllow=localhost`. |
 | `env/phase-b.env.example` | Šablóna `/etc/surebet-phase-b/phase-b.env` (bez tajomstiev, `PHASE_B_LIVE_EXECUTION=0`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1`). |
 | `env/proxy.json.example` | Šablóna `/etc/surebet-phase-b/proxy.json` s nezávislým záznamom pre každú zo 7 stávkových kancelárií (`<redacted>` zástupné hodnoty). |
 | `bin/phase-b-proxy-guard.sh` | Fail-closed preflight validátor `prefill_proxy` konfigurácie (práva `0600`/`0400`, zákaz `DIRECT`, zákaz neupravených `<redacted>`, redigovaný výstup bez hesiel). |
-| `bin/phase-b-kill-switch-check.sh` | Viacnásobná fail-closed kontrola master kill-switchu (env + root arm súbor + hardvérový sentinel + `MemAvailable >= 12 GiB`). |
+| `bin/phase-b-kill-switch-check.sh` | Kontrola nastavení, časovo obmedzeného súhlasu root, voľnej RAM a CPU PSI. |
 | `bin/phase-b-exec-entrypoint.sh` | Vstupný bod služby; overí proxy guard aj kill-switch a v tomto offline blueprinte vždy zablokuje živé podávanie stávok. |
 | `bin/phase-b-xvfb-run.sh` | Spúšťač `Xvfb :99` s náhodným `MIT-MAGIC-COOKIE-1` (`umask 077`, `-nolisten tcp`, bez `-ac`). |
 | `bin/phase-b-vnc-helper.sh` | Operátorský helper pre on-demand VNC (`run`, `start`, `stop`, `status`, `init-passwd`, `tunnel-cmd`, podpora `--dry-run`). |
@@ -43,7 +40,6 @@ Phase B beží v prísne oddelenej bezpečnostnej zóne od PREMATCH/LIVE zberač
    - `/opt/surebet-phase-b` (`0755 root:root`) — nemenný kód, skripty a venv.
    - `/var/lib/surebet-phase-b` (`0750 surebet-exec:surebet-exec`) + súkromné podadresáre `journal`, `profiles`, `x11`, `vnc`, `locks`, `logs`, `tmp` (`0700 surebet-exec:surebet-exec`).
    - `/run/surebet-phase-b` (`0750 surebet-exec:surebet-exec`) — behové zámky služby (`RuntimeDirectory=surebet-phase-b`).
-   - `/run/surebet-phase-b-hw` (`0750 root:surebet-exec`, perzistentný cez `/etc/tmpfiles.d/surebet-phase-b.conf`) — samostatný root-owned adresár pre hardvérový sentinel (len na čítanie pre `surebet-exec`, oddelený od `RuntimeDirectory`, takže ho nezmaže `systemctl stop` ani nemôže ovplyvniť `surebet-exec`).
    - `/etc/surebet-phase-b` (`0750 root:surebet-exec`) — konfiguračný adresár neprístupný pre `surebet-server`.
    - `/etc/surebet-phase-b/kill-switch` (`0750 root:surebet-exec`) — vlastní `root`, takže proces `surebet-exec` nemôže vytvoriť ani pozmeniť arm súbor.
 3. **Jadrová izolácia (`systemd` sandbox):**
@@ -57,11 +53,11 @@ Phase B beží v prísne oddelenej bezpečnostnej zóne od PREMATCH/LIVE zberač
 
 ## 3. Rozpočet zdrojov `proxmox2` a ochrana prahu `8 GiB` Guard STOP
 
-Podľa `AGENTS.md` §9 a `surebet/server/collection_guard.py` na `proxmox2` platí:
+Prahy v `surebet/server/collection_guard.py` (pred nasadením over aj bežiacu revíziu):
 
 - **`MemAvailable < 8 GiB`** → okamžitý **STOP** celého produkčného zberu.
-- **Swap-out (`pswpout` nárast)** → okamžitý **STOP**.
-- **CPU PSI `some avg10`** ≥ 30 % (6×3 s) / ≥ 40 % okamžite → **STOP**.
+- **Swap-out (zmena `pswpout`)** → okamžitý **STOP**.
+- **CPU PSI `some avg10`** ≥ 42 % (8×3 s) / ≥ 60 % okamžite → **STOP**.
 - **Memory PSI `some avg10`** ≥ 3 % (3×3 s) / ≥ 5 % okamžite → **STOP**.
 - **Watchdog:** 15 s.
 
@@ -72,9 +68,10 @@ Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
    - `MemorySwapMax=0` (nulový swap, aby Phase B nikdy nespustil `pswpout` STOP guardu).
    - **Prísny zákaz `CPUQuota=`** (cgroup v2 CFS throttling umelo zvyšoval celosystémové CPU PSI na `proxmox2` až na `40.06%` a spúšťal Guard STOP). Nižšia priorita voči zberačom (`CPUWeight=20`) je vynútená cez `CPUWeight=10`, `IOWeight=10` a `Nice=10` na službách.
    - `OOMPolicy=kill` a `OOMScoreAdjust=500` (pri pamäťovom tlaku jadro ukončí Phase B skôr než zberače alebo guard).
-2. **Tvrdá preflight rezerva `12 GiB` (`8 GiB` Guard STOP + `4 GiB` strop Phase B):**
-   - `phase-b-kill-switch-check.sh` kontroluje `MemAvailable:` v `/proc/meminfo` s tvrdým minimom `12 GiB` (zhodne s `MemoryMax=4G` a `PHASE_B_MIN_MEM_AVAILABLE_GIB=12`).
-   - Pokus znížiť `PHASE_B_MIN_MEM_AVAILABLE_GIB` pod `12` alebo chýbajúce `/proc/meminfo` skončí fail-closed STOP (rovnaká zásada ako `collection_guard.py`: chýbajúca metrika je STOP).
+2. **Master kontrola a prijatie pokusu v exec brokeri:** `MemAvailable ≥ 9 GiB` (9 437 184 KiB)
+   a CPU PSI `some avg10 < 35 %`. Chýbajúca či nejednoznačná metrika blokuje prijatie.
+   Rezerva nad STOP zberu je 1 GiB. Strop cgroup ju negarantuje počas behu.
+   Samostatné prísnejšie limity pre WARM, read-only relácie a VNC zostávajú v platnosti.
 3. **Väzba na `surebet-server-collection-guard.service`:**
    - Služby `exec`, `xvfb`, `vnc` majú `BindsTo=surebet-server-collection-guard.service` a `After=surebet-server-collection-guard.service`. Exec **broker** má osobitný postup nižšie.
 4. **Žiadne automatické reštarty (`Restart=no`):**
@@ -84,12 +81,26 @@ Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
 
 ### Exec broker: samostatný postup operátora
 
-Socket aj služba vyžadujú už aktívny guard (`Requisite` + `After`), schválenie a živý proces guardu.
-`StopPropagatedFrom` pokrýva príkaz STOP. Pri samovoľnom zániku guardu jeho `ExecStopPost` zaradí
-zastavenie oboch jednotiek bez čakania. Broker kontroluje živý proces aj pred odovzdaním požiadavky.
-Pri ukončení čaká na rozpracované operácie, ale ich dokončenie nie je zaručené. Predvolený
-`KillMode=control-group` posiela SIGTERM aj podprocesom; po `TimeoutStopSec=15s` môže nasledovať
-SIGKILL. Pri neistom výsledku zachovaj HALT, over stav a podanie neopakuj.
+Socket aj služba vyžadujú schválený aktívny guard (`Requisite` + `After`). Socket viaže `admitted`
+na rovnaký inode ako odkaz `active` na proces guardu. Výmena guardu starý socket neodistí.
+`StopPropagatedFrom` pokrýva príkaz STOP. Pri samovoľnom zániku guardu jeho `ExecStopPost`
+zaradí zastavenie oboch jednotiek bez čakania.
+
+- **Automatický STOP:** po strate guardu broker odmieta nové pokusy. Iba v2 s už prijatým
+  `attempt_id`, plánom a otvoreným auditom môže pokračovať v príprave, podaní a potvrdení
+  vrátane štartu potrebného prehliadača. Rozpracovaný `start_attempt` toto právo nezíska.
+  Mikrorežim zablokuje aj prípravu a stisky. Na dokončenie ostáva audit, overené čistenie
+  a ukončenie. Po doručení stisku je prípustné jediné čítanie čakajúceho tiketu.
+  Storno vyžaduje preukázanú prvú nohu, zachovaný termín a neprítomnosť neistého či prijatého
+  druhého podania. Pri doklade o storne bez vratky sú možné najviac dve čítania do 15 s.
+- **Čas na dokončenie:** `surebet/server/phase_b_guard.py` v `ExecStop` sleduje proces cez Linux
+  `pidfd` a predlžuje čakanie systemd najviac 150 s. Skoršie termíny tiketu ostávajú záväzné.
+  Dokončenie pri páde, OOM, vypršaní času či strate spojenia nie je zaručené.
+- **Núdzový STOP:** `phaseb-exec-units stop --apply` preruší aj toto čakanie. Po `ExecStop`
+  môže systemd poslať SIGTERM celej cgroup a po 15 s SIGKILL. Pri neistote zachovaj HALT
+  a vypnuté LIVE, over stav oboch nôh a neopakuj podanie ani storno. Chýbajúca odpoveď
+  nepotvrdzuje zamietnutie.
+
 Session, audit a PREMATCH majú vlastný životný cyklus.
 Samostatný exec broker potrebuje pre súbežné profily a obsluhu RPC aj rezervu vlákien
 (`TasksMax=1024`). Pred aktiváciou over aj kapacitu nadradeného slice a `pids.events`.
@@ -101,24 +112,26 @@ Kým sa obsah `current` nezhoduje s celým schváleným vydaním, ich väzby neo
 Použi `pilot-broker/phaseb-exec-units AKCIA` z overenej verzie Phase B (systemd ≥ 249). Bez `--apply`
 je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu jednotiek a kontrolu návratu.
 
-1. Po STOP najprv uchovaj dôkazy. `stop --apply` odstaví len exec pár aj bez guardu. Zachová `failed`
-   aj pri `trigger-limit-hit`. Pri `inactive` aj `failed` vyžaduje pre obe jednotky stabilný stav bez
-   čakajúcej úlohy, riadiaceho PID, hlavného PID služby a procesov v cgroup v2. Cesta socketu musí
+1. Po STOP najprv uchovaj dôkazy. `stop --apply` odstaví exec aj čítač rezervácií aj bez guardu.
+   Zachová `failed` aj pri `trigger-limit-hit`. Pri `inactive` aj `failed` vyžaduje pre oba páry
+   stabilný stav bez čakajúcej úlohy, riadiaceho PID, hlavného PID služby a procesov v cgroup v2. Obe cesty socketov musia
    chýbať v súborovom systéme aj v `/proc/1/net/unix`. Platí aj po `daemon-reload`, pri maske či
    chýbajúcej jednotke. Neúplný alebo meniaci sa dôkaz ponechá blokáciu štartu.
-2. `install --apply` pri odstavenom zbere nahradí obe jednotky a pridá guardu `60-phase-b-exec.conf`.
-   Nespúšťa ich. Broker musí byť z rovnakého vydania v `/opt/surebet-phase-b/current`. Bežný
+2. `install --apply` pri odstavenom zbere nahradí všetky štyri jednotky a pridá guardu `60-phase-b-exec.conf`.
+   Nespúšťa ich. Broker, `surebet/execution/pilot_authority.py` aj `surebet/server/phase_b_guard.py`
+   musia byť z rovnakého vydania v `/opt/surebet-phase-b/current`. Bežný
    `provision-phase-b.sh` ani `surebet-release` túto inštaláciu nespravujú.
    **Pri zmene obsahu drop-inu** najprv over jeho zhodu s pôvodným vydaním, spusti `rollback --apply`
    z pôvodného vydania a až potom `install --apply` z nového. Neznámy súbor ani symlink nemaž a neprepisuj.
 3. Až po diagnostike, samostatnom schválení zberu a overení všetkých STOP použi `start --apply`.
-   Overí načítané väzby a odmietne dodatočné drop-iny exec páru. Len tento príkaz po overení
-   odstavenia oboch jednotiek uvoľní prípadný `failed` na exec páre. Spustí len socket.
+   Overí načítané väzby a odmietne dodatočné drop-iny oboch párov. Len tento príkaz po overení
+   odstavenia uvoľní prípadný `failed` na exec páre. Spustí len exec socket. Broker si vyžiada
+   socket čítača; ten spustí službu až pri prvej požiadavke.
    Socket vyžaduje aj dočasný odkaz `socket-start` na živý proces správcu v adresári guardu.
    Príkaz overí, že proces guardu aj schválenie ostali rovnaké. Obnova zberu sama socket
    nespúšťa. LIVE ostáva vypnuté.
 4. Pred návratom staršieho brokera pri odstavenom zbere použi `rollback --apply`: zastaví a zamaskuje
-   obe exec jednotky a odstráni vlastný drop-in. Starý neviazaný socket neobnovuj. Návrat do prevádzky
+   všetky štyri jednotky a odstráni vlastný drop-in. Starý neviazaný socket neobnovuj. Návrat do prevádzky
    vyžaduje opätovnú inštaláciu opravenej verzie a samostatný štart.
 
 **Núdzový STOP pri súbežnej zmene:** najprv `stop --apply`. Na spoločný zámok `surebetctl` čaká najviac
@@ -189,7 +202,7 @@ Automatické riešenie alebo obchádzanie CAPTCHA / 2FA je prísne zakázané. K
 
 ---
 
-## 6. Master kill-switch (hardcoded OFF) — priorita, arm a disarm
+## 6. Master kill-switch (predvolene OFF) — priorita, arm a disarm
 
 **Kompatibilita storna pred LIVE:** klienta aj exec brokera nasaď spolu pri vypnutom LIVE.
 Nový broker odmietne LIVE `cancel_leg_online` od starého klienta bez `requested_at` a
@@ -197,9 +210,42 @@ Nový broker odmietne LIVE `cancel_leg_online` od starého klienta bez `requeste
 nevynúti skorší termín tiketu. Pred povolením LIVE over rovnakú revíziu oboch procesov
 aj po prípadnom návrate na predošlú verziu. Pri nezhode nechaj LIVE vypnuté.
 
-### Skutočná priorita konfigurácie (od predvolenej po konečnú bránu)
+### Pilot v2
 
-1. **Predvolené hodnoty v `surebet-phase-b-exec.service`:** `Environment=PHASE_B_LIVE_EXECUTION=0`, `Environment=PHASE_B_EXECUTION_MODE=dry-run`, `Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0`, `Environment=PREFILL_PROXY_FAIL_CLOSED=1`, `Environment=PHASE_B_REQUIRE_HW_SENTINEL=1`, `Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=12`.
+Obsluha vyberá `pilot_policy/v2` oddelene od zapnutia LIVE. `PilotStore` pridá verziu
+do `pilot_config` s predvolenou hodnotou `legacy_micro/v1` a trvalé `pilot_finance_v2_reservations`.
+Pred migráciou odlož všetky databázy aj konfiguráciu podľa [postupu obnovy](../../tools/ops/recovery/README.md)
+a [pravidiel BetTrackera](../../docs/redesign-bettracker-api.md#zálohy-pred-nasadením).
+Pri návrate zachovaj všetky novšie doklady a generácie. Staršiu verziu nepúšťaj nad zmenenou
+schémou bez overenia kompatibility. Pri otvorenej expozícii zastav návrat a zosúlaď stav.
+
+- Pri nasadení a reštarte ostáva LIVE vypnuté. V overenom nasadení musí byť povolený aj
+  prevádzkový režim procesu. Obsluha má jeden prepínač LIVE a samostatný HALT.
+  V2 nepoužíva `live-armed`, USB ani jednorazový finančný súhlas. Nový pokus vyžaduje
+  `MemAvailable ≥ 9 GiB`, CPU PSI `some avg10 < 35 %`, aktívny guard a žiadny STOP.
+- `PHASE_B_PILOT_DB=unix:/run/surebet-phase-b-pilot-authorization.sock` je jediná produkčná
+  adresa. Socket vytvorí systemd (`root:surebet-exec`, `0660`). Čítač pod `surebet-server`
+  overí UID klienta a číta pôvodnú DB Inspectora iba na čítanie. Inspector pri produkčnom
+  `--history-dir` aj čítač používajú `pilot_authority.STORE` v `inspector/pilot/`.
+  Ak je iná cesta v nastavení alebo druhá DB či jej sidecary v `inspector/history/pilot/`,
+  zastav nasadenie a over pôvod oboch stavov. Nič nepresúvaj. Pri rozpore Inspector
+  zaznamená chybu a pokračuje bez API a dispečera pilota. Broker overí UID poslucháča,
+  zhodu pokusu, plán, náklady a čas. Chyba čítača uzavrie podanie. Nezdieľaj adresár DB.
+- Náklady: `/etc/surebet-phase-b/kill-switch/pilot-costs.json` vo vlastníctve roota,
+  čitateľné brokerom, bez symlinkov. `pilot_cost_table/v2.entries` obsahuje po jednom
+  `pilot_costs/v2` pre usporiadanú dvojicu a trh: revízia, zdroj, čas pozorovania a expirácie,
+  výsledky a dve polia po 24 nezáporných celých nákladov v centoch pre vklady 1 až 24 €.
+  Aj nulový náklad vyžaduje dôkaz. Neúplný, duplicitný alebo expirovaný záznam nestačí.
+- Pred povolením vyžaduj rovnakú revíziu Inspectora, brokera a čítača, potvrdený doklad
+  a nezávislé čítanie histórie oboch adaptérov, na prvej nohe aj potvrdenú konečnú vratku.
+  Historické porovnanie `check_historical_receipt` potrebuje pôvodný doklad aj neskorší detail.
+  Samo nepovoľuje LIVE. Prázdne `pilot_live_pairs` blokujú zapnutie.
+- Po nasadení pri LIVE OFF skontroluj `automation`, rozhodnutie, skutočné prípravy oboch nôh,
+  upratanie a nulový počet nových pokynov na podanie. [Kontrakt pilota](../../docs/SHARED_CONTRACTS.md#opakovaný-pilot).
+
+### Staršia služba `surebet-phase-b-exec.service` – kontrola konfigurácie
+
+1. **Predvolené hodnoty v `surebet-phase-b-exec.service`:** `PHASE_B_LIVE_EXECUTION=0`, `PHASE_B_EXECUTION_MODE=dry-run`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1`, `PHASE_B_MIN_MEM_AVAILABLE_GIB=9`.
 2. **Konfiguračný súbor hostiteľa:** `EnvironmentFile=/etc/surebet-phase-b/phase-b.env` (`0600 root:root`, predvolene z `phase-b.env.example` tiež `PHASE_B_LIVE_EXECUTION=0`).
 3. **Podmienka jednotky (`systemd`):** `ConditionPathExists=/etc/surebet-phase-b/kill-switch/live-armed` — bez súboru sa služba ani nespustí.
 4. **Viacnásobná preflight kontrola (`ExecStartPre`):** `phase-b-proxy-guard.sh` + `phase-b-kill-switch-check.sh --mode=live`.
@@ -214,12 +260,14 @@ Pre povolenie `--mode=live` musia platiť **všetky 4 faktory súčasne**:
    ARMED_REASON=<schvalenie-vlastnika>
    EXPIRES_AT_EPOCH=<unix-timestamp-v-buducnosti>
    ```
-3. Hardvérový sentinel `/run/surebet-phase-b-hw/hw-killswitch-present` (v samostatnom root-owned adresári `0750 root:surebet-exec` mimo `RuntimeDirectory=surebet-phase-b`, napr. udev marker z fyzického USB kľúča operátora, vlastník `root`, práva bez `g+w`/`o+rwx`, veľkosť ≤ 4096 B, obsah `HW_SENTINEL_PRESENT=1`). Expirácia arm súboru a sentinel sú povinné aj pri starej dvojitej výnimke. Neznáme a duplicitné polia znamenajú zákaz.
-4. `MemAvailable >= 12 GiB` v `/proc/meminfo` (jednoznačný riadok s jednotkou `kB`; `8 GiB` Guard STOP + `4 GiB` Phase B strop; tvrdé minimum `12 GiB`).
+3. `MemAvailable ≥ 9 GiB` v `/proc/meminfo` bez zaokrúhľovania. Master kontrola odmietne aj nastavenie minima pod 9.
+4. CPU PSI `some avg10 < 35 %` v `/proc/pressure/cpu`.
 
-> **Poznámka:** V tomto offline blueprinte `bin/phase-b-exec-entrypoint.sh` aj po prejdení kill-switchu zlyhá fail-closed s kódom `20`, pretože živý produkčný adaptér nie je v Phase B povolený.
+> `phase-b-exec-entrypoint.sh --preflight-only` vracia 0 len po úspechu oboch kontrol.
+> Chybu brány prenesie volajúcemu. Pôvodný pevný návratový kód `20` patril staršej službe.
+> Samostatný pilotný broker tento vstupný bod nepoužíva.
 
-### Finančný preflight pilota (L6/L8a, výlučne offline)
+### Finančný preflight mikrorežimu (L6/L8a, výlučne offline)
 
 Pre operátora a vývojárov: súhlas so zberom ani štart socketu neoprávňujú finančný pokus.
 `pilot-broker/financial_preflight.py` nemá vydavateľa súhlasu, povolený pár ani trh.
@@ -240,18 +288,18 @@ Kontrola nevydáva poverenie, neozbrojí ovládač a nebráni ochrannému stornu
   Odmietnutie, pád, vratka, polnoc ani ACK neobnovia pokus.
 - Lokálne sondy musia zakaždým potvrdiť aktívny guard, neprítomnosť STOP/HALT a skutočnú zhodu
   trasy každého účtu s pridelenou proxy. Bez priamej náhrady. Vyžaduje sa master kontrola,
-  `MemAvailable ≥ 12 GiB` bez zaokrúhľovania a CPU PSI `some avg10 < 35 %`; neznáma metrika blokuje.
+  kontrola zdrojov podľa nasadenej verzie `FinancialPreflight` a jednoznačné metriky.
   Prísnejšie kontroly WARM ostávajú samostatné. Zmena prostredia mimo procesu nepotvrdzuje STOP.
 
 ### Okamžité odzbrojenie (DISARM — emergency stop)
 
-Pri pilote vyžaduj trvalý HALT a vypnutie režimov, nezávisle over STOP oboch exec jednotiek
+Pri pilote vyžaduj trvalý HALT a vypnutie režimov, nezávisle over STOP oboch párov jednotiek
 postupom vyššie. Pri možnom podaní zachovaj expozíciu, over obe nohy a neopakuj akciu.
 Tvrdý STOP platí aj pre storno. Pre staršiu službu vykonaj všetky kroky:
 
 ```bash
 systemctl stop surebet-phase-b-exec.service surebet-phase-b-vnc.service surebet-phase-b-xvfb.service
-rm -f /etc/surebet-phase-b/kill-switch/live-armed /run/surebet-phase-b-hw/hw-killswitch-present
+rm -f /etc/surebet-phase-b/kill-switch/live-armed
 # Overenie, že /etc/surebet-phase-b/phase-b.env má PHASE_B_LIVE_EXECUTION=0
 ```
 
@@ -284,16 +332,15 @@ Postup sa nijako nedotýka bežiacich služieb `surebet-server*`, ich zberačov,
 # 1. Zastaviť všetky Phase B jednotky (ak by niektorá bežala)
 systemctl stop surebet-phase-b-exec.service surebet-phase-b-vnc.service surebet-phase-b-xvfb.service 2>/dev/null || true
 
-# 2. Odstrániť Phase B systemd jednotky, slice a tmpfiles.d konfiguráciu
+# 2. Odstrániť Phase B systemd jednotky a slice po odstavení všetkých používateľov
 rm -f /etc/systemd/system/surebet-phase-b.slice \
       /etc/systemd/system/surebet-phase-b-exec.service \
       /etc/systemd/system/surebet-phase-b-xvfb.service \
-      /etc/systemd/system/surebet-phase-b-vnc.service \
-      /etc/tmpfiles.d/surebet-phase-b.conf
+      /etc/systemd/system/surebet-phase-b-vnc.service
 systemctl daemon-reload
 
 # 3. (Voliteľne zazálohovať journal) a odstrániť izolované adresáre Phase B
-rm -rf /run/surebet-phase-b /run/surebet-phase-b-hw /etc/surebet-phase-b /var/lib/surebet-phase-b /opt/surebet-phase-b
+rm -rf /run/surebet-phase-b /etc/surebet-phase-b /var/lib/surebet-phase-b /opt/surebet-phase-b
 
 # 4. Odstrániť izolovaného používateľa a skupinu
 userdel surebet-exec 2>/dev/null || true

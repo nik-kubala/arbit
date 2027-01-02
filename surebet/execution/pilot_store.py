@@ -25,7 +25,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,9 @@ from .pilot_contracts import (
     PILOT_MIN_KEEPALIVE_INTERVAL_SEC,
     PILOT_MIN_STAKE_EUR,
     PILOT_MODE_LABELS_SK,
+    PILOT_POLICY_LEGACY,
+    PILOT_POLICY_V2,
+    PILOT_V2_LIMITS,
     PILOT_RELOGIN_COOLDOWN_SEC,
     PILOT_RELOGIN_STATUSES,
     PILOT_STATUS_SCHEMA,
@@ -111,6 +114,7 @@ _ALLOWED_CONFIG_FIELDS: frozenset[str] = frozenset(
         "auto_relogin_enabled",
         "keepalive_interval_sec",
         "active_hours_enabled",
+        "pilot_policy",
     }
 )
 _CONFIG_MODES: frozenset[str] = frozenset({PilotMode.OFF.value, PilotMode.DRY_RUN.value, PilotMode.LIVE.value})
@@ -179,6 +183,7 @@ _PILOT_DDL: tuple[str, ...] = (
         keepalive_interval_sec INTEGER NOT NULL DEFAULT 1200 CHECK (keepalive_interval_sec BETWEEN 300 AND 3600),
         active_hours_enabled INTEGER NOT NULL DEFAULT 1 CHECK (active_hours_enabled IN (0, 1)),
         active_hours_seed TEXT NOT NULL DEFAULT '',
+        pilot_policy TEXT NOT NULL DEFAULT 'legacy_micro/v1' CHECK (pilot_policy IN ('legacy_micro/v1', 'pilot_policy/v2')),
         updated_at REAL NOT NULL
     ) STRICT""",
     """CREATE TABLE IF NOT EXISTS pilot_active_hours_schedule (
@@ -328,6 +333,7 @@ class PilotConfigState:
     auto_relogin_enabled: bool = False
     keepalive_interval_sec: int = PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC
     active_hours_enabled: bool = True
+    pilot_policy: str = PILOT_POLICY_LEGACY
 
 
 def _ensure_private_path(db_path: Path) -> None:
@@ -432,16 +438,36 @@ _FINANCE_TABLES = {
         journal_seq INTEGER NOT NULL CHECK(journal_seq>0),
         ledger_seq INTEGER NOT NULL CHECK(ledger_seq>=0)) STRICT""",
 }
+# One immutable row per repeatable attempt. The checks repeat PILOT_V2_LIMITS
+# on purpose: a faulty caller cannot store a larger authorization.
+_PILOT_V2_TABLE = f"""(
+        reservation_id TEXT PRIMARY KEY REFERENCES pilot_attempts(attempt_id),
+        opportunity_hash TEXT NOT NULL CHECK(length(opportunity_hash)=64),
+        leg1_cents INTEGER NOT NULL CHECK(leg1_cents BETWEEN 100 AND 2400 AND leg1_cents%100=0),
+        leg2_cents INTEGER NOT NULL CHECK(leg2_cents BETWEEN 100 AND 2400 AND leg2_cents%100=0),
+        cost_cents INTEGER NOT NULL CHECK(cost_cents>=0),
+        reserved_at REAL NOT NULL CHECK(reserved_at>0),
+        expires_at REAL NOT NULL CHECK(expires_at>reserved_at),
+        binding TEXT NOT NULL UNIQUE CHECK(length(binding)=64),
+        policy TEXT NOT NULL CHECK(policy='{PILOT_POLICY_V2}'),
+        authorization TEXT NOT NULL CHECK(json_valid(authorization)),
+        CHECK(leg1_cents+leg2_cents+cost_cents<=2500)) STRICT"""
 _FINANCE_SCHEMA = {
     f"pilot_finance_v1_{name}": f"CREATE TABLE pilot_finance_v1_{name}{ddl}"
     for name, ddl in _FINANCE_TABLES.items()
 }
+_FINANCE_SCHEMA["pilot_finance_v2_reservations"] = f"CREATE TABLE pilot_finance_v2_reservations{_PILOT_V2_TABLE}"
 _FINANCE_SCHEMA.update({
     f"{table}_no_{op}": f"""CREATE TRIGGER {table}_no_{op} BEFORE {op} ON {table}
         BEGIN SELECT RAISE(ABORT,'immutable financial evidence'); END"""
     for table in tuple(_FINANCE_SCHEMA) for op in ("update", "delete")
 })
-_FINANCE_BEFORE_BOUNDS = {name: ddl for name, ddl in _FINANCE_SCHEMA.items()
+_FINANCE_SCHEMA["pilot_finance_v2_reservations_live_only"] = """CREATE TRIGGER pilot_finance_v2_reservations_live_only
+    BEFORE INSERT ON pilot_finance_v2_reservations
+    WHEN NOT EXISTS (SELECT 1 FROM pilot_attempts WHERE attempt_id=NEW.reservation_id AND mode='LIVE')
+    BEGIN SELECT RAISE(ABORT,'rehearsal cannot be authorized'); END"""
+_FINANCE_V1 = {name: ddl for name, ddl in _FINANCE_SCHEMA.items() if name.startswith("pilot_finance_v1_")}
+_FINANCE_BEFORE_BOUNDS = {name: ddl for name, ddl in _FINANCE_V1.items()
                           if not name.startswith("pilot_finance_v1_incident_bounds")}
 _INCIDENT_HISTORY = """SELECT * FROM pilot_finance_v1_incidents
     UNION ALL
@@ -458,6 +484,17 @@ class OneShotReservation:
     one_shot_token_digest: str
     reserved_at: float
     schema: str = field(default="one_shot_reservation/v1", init=False)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PilotReservation:
+    reservation_id: str
+    binding: str
+    stakes_cents: tuple[int, int]
+    cost_cents: int
+    reserved_at: float
+    expires_at: float
+    schema: str = field(default="pilot_reservation/v2", init=False)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -622,6 +659,8 @@ class PilotStore:
                     ("keepalive_interval_sec", f"INTEGER NOT NULL DEFAULT {PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC}"),
                     ("active_hours_enabled", "INTEGER NOT NULL DEFAULT 1"),
                     ("active_hours_seed", "TEXT NOT NULL DEFAULT ''"),
+                    ("pilot_policy", "TEXT NOT NULL DEFAULT 'legacy_micro/v1' "
+                                     "CHECK (pilot_policy IN ('legacy_micro/v1', 'pilot_policy/v2'))"),
                 ):
                     if col_name not in cfg_cols:
                         self._conn.execute(f"ALTER TABLE pilot_config ADD COLUMN {col_name} {col_ddl}")
@@ -773,12 +812,13 @@ class PilotStore:
         db = self._conn
         existing = dict(db.execute(
             "SELECT name,sql FROM sqlite_schema WHERE name GLOB 'pilot_finance_*'"))
-        if existing and existing not in (_FINANCE_BEFORE_BOUNDS, _FINANCE_SCHEMA):
+        if existing and existing not in (_FINANCE_BEFORE_BOUNDS, _FINANCE_V1, _FINANCE_SCHEMA):
             raise PilotUnavailableError("schema_invalid", "Unexpected financial evidence schema")
         for name, ddl in _FINANCE_SCHEMA.items():
             if name not in existing:
                 db.execute(ddl)
         for event, table in (("one_shot_consumed", "pilot_finance_v1_reservations"),
+                             ("pilot_v2_reserved", "pilot_finance_v2_reservations"),
                              ("external_overfill", f"({_INCIDENT_HISTORY})"),
                              ("crash_reconciled", "pilot_finance_v1_resolutions")):
             if db.execute(f"SELECT (SELECT COUNT(*) FROM pilot_config_events WHERE event_type=?) "
@@ -972,6 +1012,7 @@ class PilotStore:
             auto_relogin_enabled=bool(row["auto_relogin_enabled"]),
             keepalive_interval_sec=int(row["keepalive_interval_sec"]),
             active_hours_enabled=bool(row["active_hours_enabled"]),
+            pilot_policy=row["pilot_policy"],
         )
 
     def _ensure_active_hours_schedule_tx(self, now_ts: float) -> sqlite3.Row:
@@ -1048,7 +1089,7 @@ class PilotStore:
         next_open_ts = float(win["next_open_ts"])
         in_window = bool(start_ts <= now_ts < cutoff_ts)
         return {
-            "enabled": bool(cfg.active_hours_enabled),
+            "enabled": cfg.pilot_policy == PILOT_POLICY_V2 or bool(cfg.active_hours_enabled),
             "timezone": PILOT_TIMEZONE,
             "service_day": sd,
             "start_local": start_local,
@@ -1177,8 +1218,11 @@ class PilotStore:
             _, count, _, _ = self._today_counts_tx(self._now(now_ts))
             return count
 
-    def _require_live_pair_tx(self, access_check: Callable[[str], bool] | None = None) -> None:
-        if not has_accessible_live_pair(live.enabled(self.live_policy()), access_check):
+    def _require_live_pair_tx(self, access_check: Callable[[str], bool] | None = None, *, pair=None) -> None:
+        enabled = live.enabled(self.live_policy())
+        if pair is not None:
+            enabled = tuple(book for book in pair if book in enabled)
+        if not has_accessible_live_pair(enabled, access_check):
             raise PilotPreconditionError("precondition_failed", "insufficient_live_books",
                                          reasons=["insufficient_live_books"])
 
@@ -1214,21 +1258,28 @@ class PilotStore:
         enabled = live.enabled(self.live_policy())
         if not has_accessible_live_pair(enabled, access_check):
             blockers.append("insufficient_live_books")
-        # STOP can only add a veto. Retain every configured freshness check.
+        # v2 can arm only if the same two books are both current and accessible.
+        # Legacy requires every configured login. VNC remains global for both.
+        fresh = []
+        session_blocks = []
         for bm in enabled:
             if bm not in sessions:
-                blockers.append(f"session_{bm}_not_logged_in")
+                session_blocks.append(f"session_{bm}_not_logged_in")
                 continue
             s = sessions[bm]
-            if not s.logged_in or s.status != PilotSessionStatus.LOGGED_IN or s.auto_login_hold:
-                blockers.append(f"session_{bm}_not_logged_in")
+            if (not s.logged_in or s.status != PilotSessionStatus.LOGGED_IN or s.auto_login_hold
+                    or cfg.pilot_policy == PILOT_POLICY_V2 and s.needs_attention):
+                session_blocks.append(f"session_{bm}_not_logged_in")
             elif (
                 s.checked_at is None
                 or (now_ts - float(s.checked_at)) > self.max_session_age_sec
-                or float(s.checked_at) > now_ts + 60.0
+                or float(s.checked_at) > now_ts + (0 if cfg.pilot_policy == PILOT_POLICY_V2 else 60.0)
             ):
-                # Fail closed against ~22-min idle session expiry AND future-skewed checked_at (> now + 60s)
-                blockers.append(f"session_{bm}_stale")
+                session_blocks.append(f"session_{bm}_stale")
+            else:
+                fresh.append(bm)
+        if cfg.pilot_policy != PILOT_POLICY_V2 or not has_accessible_live_pair(fresh, access_check):
+            blockers.extend(session_blocks)
         if vnc_active_bm is not None:
             blockers.append("vnc_login_active")
         return (master_env_ok, blockers, vnc_active_bm)
@@ -1290,7 +1341,7 @@ class PilotStore:
                 "keepalive_interval_sec": cfg.keepalive_interval_sec,
                 "keepalive_stagger_sec": PILOT_KEEPALIVE_STAGGER_SEC,
                 "relogin_cooldown_sec": PILOT_RELOGIN_COOLDOWN_SEC,
-                "active_hours_enabled": cfg.active_hours_enabled,
+                "active_hours_enabled": cfg.pilot_policy == PILOT_POLICY_V2 or cfg.active_hours_enabled,
                 "active_hours": active_hours,
                 "halted": cfg.halted,
                 "halted_code": cfg.halted_code,
@@ -1307,6 +1358,9 @@ class PilotStore:
                 "today_dry_run_count": today_dry_count,
                 "today_storno_count": today_storno_count,
                 "daily_limit": cfg.daily_limit,
+                "pilot_policy": cfg.pilot_policy,
+                "pilot_policy_limits": asdict(PILOT_V2_LIMITS) if cfg.pilot_policy == PILOT_POLICY_V2 else None,
+                "pilot_tickets_today": self._ticket_counts(now),
                 "max_stake_eur": cfg.max_stake_eur,
                 "hard_max_stake_eur": PILOT_HARD_MAX_STAKE_EUR,
                 "whole_euro_only": True,
@@ -1334,7 +1388,8 @@ class PilotStore:
         env: Mapping[str, str] | None = None,
         recent_audit_count: int | None = None,
         access_check: Callable[[str], bool] | None = None,
-        check_finance: Callable[[], None] | None = None,
+        check_finance: Callable[[], tuple[str, str] | None] | None = None,
+        expected_pilot_policy: str | None = None,
     ) -> dict[str, Any]:
         """Validate & atomically persist ``POST /api/pilot/config`` updates (R21 locks #1-#4)."""
         if not isinstance(patch, Mapping) or len(patch) == 0:
@@ -1370,6 +1425,10 @@ class PilotStore:
                     extra={"fields": ["mode"]},
                 )
             req_mode = raw_m
+
+        req_policy: str | None = patch.get("pilot_policy")
+        if "pilot_policy" in patch and req_policy not in (PILOT_POLICY_LEGACY, PILOT_POLICY_V2):
+            raise PilotValidationError("invalid_field", "Unknown pilot_policy", extra={"fields": ["pilot_policy"]})
 
         for bfield in (
             "live_enabled",
@@ -1465,6 +1524,9 @@ class PilotStore:
                 "Cannot clear halt and enable live in the same request; acknowledge halt first, then arm live",
             )
 
+        if req_policy is not None and wants_live:
+            raise PilotValidationError("conflicting_fields", "Select pilot_policy before arming live")
+
         with self._lock:
             now = self._now(now_ts)
             if authorize is not None:
@@ -1473,6 +1535,12 @@ class PilotStore:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 cfg = self._read_config_tx()
+                self._require_policy_tx(cfg, expected_pilot_policy)
+                if req_policy is not None and req_policy != cfg.pilot_policy:
+                    self._require_idle_tx(cfg)
+                    if cfg.live_enabled or self.pending_submits():
+                        raise PilotConflictError("live_armed", "Najprv vypni LIVE a vyrieš otvorené podania.")
+                    self._conn.execute("UPDATE pilot_config SET pilot_policy=? WHERE id=1", (req_policy,))
                 sessions = {bm: self._read_session_tx(bm) for bm in SESSION_BOOKMAKERS}
                 _, today_count, _, _ = self._today_counts_tx(now)
 
@@ -1489,6 +1557,9 @@ class PilotStore:
                 new_relogin = cfg.auto_relogin_enabled if req_relogin is None else req_relogin
                 new_ka_interval = cfg.keepalive_interval_sec if req_ka_interval is None else req_ka_interval
                 new_active_hours = cfg.active_hours_enabled if req_active_hours is None else req_active_hours
+                if (req_policy or cfg.pilot_policy) == PILOT_POLICY_V2 and req_active_hours is False:
+                    raise PilotValidationError("invalid_field", "Pilot v2 vyžaduje aktívne hodiny.",
+                                               extra={"fields": ["active_hours_enabled"]})
 
                 if req_ack is True:
                     if cfg.halted and self._session_action_active_tx():
@@ -1565,6 +1636,8 @@ class PilotStore:
                         )
                     if new_unver:
                         blockers.append("unverified_override_live_forbidden")
+                    if self.pilot_policy == PILOT_POLICY_V2 and check_finance is None:
+                        blockers.append("approval_invalid")
                     non_env_blockers = [b for b in blockers if b != "master_env_disabled"]
                     if non_env_blockers:
                         raise PilotPreconditionError(
@@ -1615,15 +1688,19 @@ class PilotStore:
                         "auto_relogin_enabled": new_relogin,
                         "keepalive_interval_sec": new_ka_interval,
                         "active_hours_enabled": new_active_hours,
+                        "pilot_policy": req_policy or cfg.pilot_policy,
                         "acknowledge_halt": bool(req_ack),
                         "acknowledge_reason": req_ack_reason,
                     },
                 )
                 # The filesystem veto can change independently of the SQLite lock.
                 if arming_live:
-                    if check_finance is not None:
-                        check_finance()
-                    self._require_live_pair_tx(access_check)
+                    checked = check_finance() if check_finance is not None else None
+                    if cfg.pilot_policy == PILOT_POLICY_V2 and (
+                            type(checked) is not tuple or not all(type(b) is str for b in checked)
+                            or not live.valid_pair(checked, "LIVE")):
+                        raise PilotPreconditionError("precondition_failed", reasons=["approval_invalid"])
+                    self._require_live_pair_tx(access_check, pair=checked if cfg.pilot_policy == PILOT_POLICY_V2 else None)
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:
@@ -2680,11 +2757,34 @@ class PilotStore:
                 self._conn.rollback()
                 raise
 
-    def _daily_block(self, pair, ts, policy):
-        counts = dict(self._conn.execute(
+    def _ticket_counts(self, ts, exclude=''):
+        """Accepted or still unresolved tickets per bookmaker on this Bratislava day, never attempts."""
+        return dict(self._conn.execute(
             "SELECT bookmaker,count(*) FROM pilot_submit_intents WHERE submitted_at>=? AND submitted_at<? "
-            "AND outcome IS NOT 'REJECTED' GROUP BY bookmaker", bratislava_day_bounds(ts)))
-        return next(('daily_limit_reached:' + b for b in pair if counts.get(b, 0) >= policy['books'][b]['daily']), '')
+            "AND outcome IS NOT 'REJECTED' AND attempt_id<>? GROUP BY bookmaker",
+            (*bratislava_day_bounds(ts), exclude)))
+
+    def _daily_block(self, pair, ts, policy, exclude=''):
+        counts = self._ticket_counts(ts, exclude)
+        top = PILOT_V2_LIMITS.daily_tickets if self.pilot_policy == PILOT_POLICY_V2 else math.inf
+        return next(('daily_limit_reached:' + b for b in pair
+                     if counts.get(b, 0) >= min(top, policy['books'][b]['daily'])), '')
+
+    @property
+    def pilot_policy(self) -> str:
+        """The durable version. Selecting it never arms LIVE and survives a restart."""
+        with self._lock:
+            return self._conn.execute("SELECT pilot_policy FROM pilot_config WHERE id=1").fetchone()[0]
+
+    def stake_cap_eur(self, mode: str, pair: tuple[str, str]) -> int:
+        """Total whole-euro ceiling for sizing. The legacy DRY setting never lowers v2."""
+        v2 = self.pilot_policy == PILOT_POLICY_V2
+        if mode == "LIVE":
+            cap = live.cap(self.live_policy(), pair)
+            return min(cap, PILOT_V2_LIMITS.total_cents // 100) if v2 else cap
+        if v2:
+            return PILOT_V2_LIMITS.total_cents // 100
+        return min(self.get_config().max_stake_eur, PILOT_HARD_MAX_STAKE_EUR)
 
     def has_unmapped_submits(self):
         # Pre-R45 submissions have no direction evidence. Do not infer it from labels.
@@ -2738,8 +2838,11 @@ class PilotStore:
     def pending_submits(self):
         with self._lock:
             return [dict(row) for row in self._conn.execute(
-                "SELECT i.*, a.leg1_bt_op_id,r.binding FROM pilot_submit_intents i JOIN pilot_attempts a USING(attempt_id) "
+                "SELECT i.*, a.leg1_bt_op_id,COALESCE(r.binding,p.binding) AS binding,"
+                "CASE i.phase WHEN 'LEG1' THEN p.leg1_cents ELSE p.leg2_cents END AS approved_cents "
+                "FROM pilot_submit_intents i JOIN pilot_attempts a USING(attempt_id) "
                 "LEFT JOIN pilot_finance_v1_reservations r ON r.reservation_id=a.attempt_id "
+                "LEFT JOIN pilot_finance_v2_reservations p ON p.reservation_id=a.attempt_id "
                 "WHERE i.outcome IS NULL"
             )]
 
@@ -2788,13 +2891,25 @@ class PilotStore:
         # a known observation, a crash or a new one-shot reservation.
         if db.execute("""SELECT 1 FROM pilot_submit_intents i
                 LEFT JOIN pilot_attempts a USING(attempt_id)
-                LEFT JOIN pilot_finance_v1_reservations r ON r.reservation_id=i.attempt_id
+                LEFT JOIN (SELECT reservation_id FROM pilot_finance_v1_reservations UNION ALL
+                           SELECT reservation_id FROM pilot_finance_v2_reservations) r
+                    ON r.reservation_id=i.attempt_id
                 WHERE i.outcome='AMBIGUOUS_SUBMIT' AND (
                     a.status IS NOT 'MANUAL_INTERVENTION_REQUIRED' OR a.finished_at IS NULL
                     OR a.halt_triggered IS NOT 1 OR i.observed_cents IS NOT NULL
                     OR r.reservation_id IS NOT NULL) LIMIT 1""").fetchone():
             blockers.append("exposure_unknown")
-        if grant is not None:
+        if self.pilot_policy == PILOT_POLICY_V2:
+            if self._unsafe_attempt_tx(exclude="" if grant is None else grant.attempt_id):
+                blockers.append("previous_attempt_unresolved")
+            if grant is not None and not self._pilot_grant_current_tx(grant):
+                blockers.append("approval_mismatch")
+            return blockers
+        # A repeatable pilot can never be downgraded to a fresh one-shot quota.
+        versioned = db.execute("SELECT 1 FROM pilot_finance_v2_reservations LIMIT 1").fetchone()
+        if grant is not None and (versioned or getattr(grant, "policy", PILOT_POLICY_LEGACY) != PILOT_POLICY_LEGACY):
+            blockers.append("approval_mismatch")
+        elif grant is not None:
             p = grant.approval
             row = db.execute("""SELECT r.*,a.leg1_bookmaker,a.leg2_bookmaker FROM pilot_finance_v1_reservations r
                 JOIN pilot_attempts a ON a.attempt_id=r.reservation_id
@@ -2810,13 +2925,97 @@ class PilotStore:
                     or db.execute("SELECT 1 FROM pilot_finance_v1_reservations WHERE reservation_id<>?",
                                   (grant.attempt_id,)).fetchone()):
                 blockers.append("approval_mismatch")
-        elif db.execute("SELECT 1 FROM pilot_finance_v1_reservations LIMIT 1").fetchone():
+        elif versioned or db.execute("SELECT 1 FROM pilot_finance_v1_reservations LIMIT 1").fetchone():
             blockers.append("one_shot_consumed")
         if is_pilot_env_live_allowed():
             # The deployed process must not reach the legacy simulator path
             # when the master switch is on. L8 must supply a trusted preflight.
             blockers.append("approval_invalid")
         return blockers
+
+    def _pilot_grant_current_tx(self, grant):
+        """Match the stored authorization byte for byte, not merely its identifier."""
+        if getattr(grant, "policy", None) != PILOT_POLICY_V2:
+            return False
+        row = self._conn.execute("""SELECT p.*,a.leg1_bookmaker,a.leg2_bookmaker FROM pilot_finance_v2_reservations p
+            JOIN pilot_attempts a ON a.attempt_id=p.reservation_id
+            JOIN pilot_config c ON c.active_attempt_id=p.reservation_id
+            WHERE p.reservation_id=? AND a.mode='LIVE' AND a.status='IN_PROGRESS' AND a.execution_id=?
+            AND c.live_enabled=1 AND c.dry_run=0 AND c.halted=0 AND c.allow_unverified_pilot=0""",
+            (grant.attempt_id, "pilot-" + grant.attempt_id)).fetchone()
+        return bool(row and row["binding"] == grant.binding and row["authorization"] == grant.raw
+                    and (row["leg1_bookmaker"], row["leg2_bookmaker"]) == grant.pair
+                    and row["reserved_at"] <= self._now() < row["expires_at"])
+
+    def _unsafe_attempt_tx(self, *, only=None, exclude=""):
+        """Any LIVE attempt whose end does not prove what happened to both intents.
+
+        A resolved crash generation is the only other proof. NULL never means safe.
+        """
+        none = "({0}.intent_id IS NULL OR ({0}.outcome='REJECTED' AND {0}.observed_cents IS NULL))"
+        full = "({0}.outcome='ACCEPTED' AND {0}.observed_cents={0}.cents)"
+        return self._conn.execute(f"""SELECT 1 FROM pilot_attempts a
+            LEFT JOIN pilot_finance_v1_reservations r ON r.reservation_id=a.attempt_id
+            LEFT JOIN pilot_finance_v2_reservations p ON p.reservation_id=a.attempt_id
+            LEFT JOIN pilot_finance_v1_crashes c ON c.reservation_id=a.attempt_id
+            LEFT JOIN pilot_finance_v1_resolutions z ON z.generation=c.generation
+            LEFT JOIN pilot_submit_intents x ON x.attempt_id=a.attempt_id AND x.phase='LEG1'
+            LEFT JOIN pilot_submit_intents y ON y.attempt_id=a.attempt_id AND y.phase='LEG2'
+            WHERE a.mode='LIVE' AND a.attempt_id<>? AND a.attempt_id=COALESCE(?,a.attempt_id)
+            AND z.generation IS NULL AND COALESCE(
+                (r.reservation_id IS NULL AND p.reservation_id IS NULL
+                 AND a.status NOT IN ('IN_PROGRESS','MANUAL_INTERVENTION_REQUIRED'))
+                OR (a.status='HEDGED' AND {full.format("x")} AND {full.format("y")})
+                OR (a.status='STORNO_CONFIRMED' AND x.outcome IN ('ACCEPTED','PARTIAL_ACCEPT')
+                    AND x.observed_cents<=x.cents AND {none.format("y")})
+                OR (a.status IN ('ABORTED','FAILED') AND {none.format("x")} AND {none.format("y")}),
+            0)=0 LIMIT 1""", (exclude, only)).fetchone() is not None
+
+    def _require_pilot_tx(self, pair, now):
+        """Admission of the next repeatable attempt: armed, idle and nothing left uncertain."""
+        cfg = self._read_config_tx()
+        if self.pilot_policy != PILOT_POLICY_V2:
+            raise PilotConflictError("approval_mismatch")
+        if cfg.halted:
+            raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])
+        self._require_idle_tx(cfg)
+        if blockers := self._finance_blockers_tx():
+            raise PilotConflictError(blockers[0])
+        if (not is_pilot_env_live_allowed(self._env) or not cfg.live_enabled
+                or cfg.dry_run or cfg.allow_unverified_pilot):
+            raise PilotConflictError("approval_invalid")
+        if self.pending_submits():
+            raise PilotConflictError("pending_submit")
+        if block := self._daily_block(pair, now, self.live_policy()):
+            raise PilotConflictError(block)
+
+    def _reserve_pilot_tx(self, grant, admission, now, evidence):
+        """Store the attempt and its exact authorization in the caller's transaction."""
+        key = grant.opportunity_hash
+        if admission["mode"] != "LIVE" or admission["attempt_id"] != grant.attempt_id:
+            raise PilotConflictError("approval_mismatch")
+        if self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE opportunity_hash=?", (key,)).fetchone():
+            raise PilotConflictError("duplicate_submit")
+        self._reserve_attempt_tx(**dict(admission, started_at=now))
+        reserved_at = self._now()
+        if (not now <= reserved_at < grant.expires_at
+                or bratislava_day_bounds(now) != bratislava_day_bounds(reserved_at)):
+            raise PilotConflictError("approval_expired")
+        receipt = PilotReservation(grant.attempt_id, grant.binding, grant.stakes_cents, sum(grant.costs),
+                                   reserved_at, grant.expires_at)
+        self._conn.execute("INSERT INTO pilot_finance_v2_reservations VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (receipt.reservation_id, key, *receipt.stakes_cents, receipt.cost_cents,
+                            reserved_at, receipt.expires_at, receipt.binding, grant.policy, grant.raw))
+        self._append_event_tx("pilot_v2_reserved", reserved_at, evidence)
+        return receipt
+
+    def pilot_reservation(self, attempt_id) -> PilotReservation | None:
+        """Read after a lost response. A found row never authorizes a second reservation."""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM pilot_finance_v2_reservations WHERE reservation_id=?",
+                                     (attempt_id,)).fetchone()
+        return row and PilotReservation(row["reservation_id"], row["binding"], (row["leg1_cents"], row["leg2_cents"]),
+                                        row["cost_cents"], row["reserved_at"], row["expires_at"])
 
     def _incident_tx(self, claim, accepted, now, *, upper=None):
         """Record a financial fact without resolving it as an ordinary acceptance."""
@@ -2883,8 +3082,12 @@ class PilotStore:
             try:
                 if blockers := self._finance_blockers_tx(grant):
                     raise PilotConflictError(blockers[0])
+                if self.pilot_policy == PILOT_POLICY_V2:
+                    if (grant is None or phase not in ("LEG1", "LEG2") or type(cents) is not int
+                            or cents != grant.stakes_cents[phase == "LEG2"] or key != grant.opportunity_hash):
+                        raise PilotConflictError("approval_mismatch")
                 if grant is not None:
-                    if (attempt_id != grant.attempt_id or cents != 100
+                    if (attempt_id != grant.attempt_id or (self.pilot_policy != PILOT_POLICY_V2 and cents != 100)
                             or intent_id != f"pilot-{attempt_id}:{phase}" or check_finance is None):
                         raise PilotConflictError("approval_mismatch")
                     check_finance()
@@ -2897,6 +3100,8 @@ class PilotStore:
                 if attempt and not live.valid_pair((attempt['leg1_bookmaker'], attempt['leg2_bookmaker']), 'LIVE'):
                     raise PilotConflictError('submit_blocked', 'Locked first leg')
                 cap = live.cap(policy, (attempt['leg1_bookmaker'], attempt['leg2_bookmaker'])) if attempt else 0
+                if self.pilot_policy == PILOT_POLICY_V2:
+                    cap = min(cap, PILOT_V2_LIMITS.total_cents // 100)
                 if (cfg.halted or cfg.dry_run or not cfg.live_enabled or cfg.active_attempt_id != attempt_id
                         or not attempt or not is_pilot_env_live_allowed(self._env)
                         or phase not in ("LEG1", "LEG2") or type(cents) is not int or cents % 100
@@ -3026,6 +3231,12 @@ class PilotStore:
                 (start, *pair, *pair)).fetchone():
             raise PilotConflictError("one_shot_consumed")
 
+    @staticmethod
+    def _require_policy_tx(cfg, expected):
+        """Bind the caller's snapshot to this transaction; None leaves the version unchecked."""
+        if expected is not None and expected != cfg.pilot_policy:
+            raise PilotConflictError("pilot_policy_changed", "Verzia pilota sa medzitým zmenila.")
+
     def reserve_attempt(
         self,
         *,
@@ -3043,22 +3254,30 @@ class PilotStore:
         pair: tuple[str, str] = PILOT_BOOKMAKERS,
         position=None, expected_policy=None, decision=None,
         allow_single_dry_run_when_off: bool = False,
+        expected_pilot_policy: str | None = None,
     ) -> None:
         """Atomically acquire single-attempt lock and enforce DST-safe bookmaker limits for LIVE mode."""
         with self._sync_transaction():
+            self._require_policy_tx(self._read_config_tx(), expected_pilot_policy)
+            if mode == "LIVE" and self.pilot_policy == PILOT_POLICY_V2:
+                raise PilotConflictError("approval_required")
             self._reserve_attempt_tx(attempt_id=attempt_id, execution_id=execution_id, mode=mode,
                                      started_at=started_at, match_name=match_name, sport=sport, market=market,
                                      unverified_pilot_override=unverified_pilot_override, audit_dir=audit_dir,
                                      require_mode_armed=require_mode_armed, enforce_active_hours=enforce_active_hours,
                                      pair=pair, position=position, expected_policy=expected_policy, decision=decision,
-                                     allow_single_dry_run_when_off=allow_single_dry_run_when_off)
+                                     allow_single_dry_run_when_off=allow_single_dry_run_when_off,
+                                     expected_pilot_policy=expected_pilot_policy)
 
     def _reserve_attempt_tx(self, *, attempt_id, execution_id, mode, started_at, match_name, sport, market,
                             unverified_pilot_override, pair, audit_dir=None, require_mode_armed=False,
                             enforce_active_hours=False, position=None, expected_policy=None, decision=None,
-                            allow_single_dry_run_when_off=False):
+                            allow_single_dry_run_when_off=False, expected_pilot_policy=None):
         """Shared attempt admission. Only the ledger bridge can consume a one-shot approval."""
-        if not live.valid_pair(pair, mode):
+        cfg = self._read_config_tx()
+        self._require_policy_tx(cfg, expected_pilot_policy)
+        # A v2 rehearsal follows the same leg order as plan_live_legs, not the canonical DRY list.
+        if not live.valid_pair(pair, "LIVE" if cfg.pilot_policy == PILOT_POLICY_V2 else mode):
             raise PilotValidationError("invalid_pair", "Unsupported pilot pair for this mode")
         if mode not in ("LIVE", "DRY_RUN"):
             raise PilotValidationError("invalid_field", f"Invalid attempt mode: {mode!r}")
@@ -3066,7 +3285,6 @@ class PilotStore:
         ts = require_finite_ts(started_at, "started_at")
         bdate = bratislava_local_dt(ts).strftime("%Y-%m-%d")
 
-        cfg = self._read_config_tx()
         if mode == "LIVE" and (blockers := self._finance_blockers_tx()):
             raise PilotConflictError(blockers[0])
         if cfg.halted:
@@ -3095,7 +3313,7 @@ class PilotStore:
             or is_pilot_env_live_allowed(self._env)
             or cfg.live_enabled
         )
-        if must_enforce_active_hours and cfg.active_hours_enabled:
+        if cfg.pilot_policy == PILOT_POLICY_V2 or (must_enforce_active_hours and cfg.active_hours_enabled):
             ah = self._active_hours_state_tx(cfg, ts)
             if not ah["in_window"]:
                 raise PilotPreconditionError(
@@ -3117,8 +3335,16 @@ class PilotStore:
                 raise PilotPreconditionError(reason, reason, reasons=[reason])
             if position is not None:
                 self._conn.execute('INSERT INTO pilot_positions VALUES(?,?)', (attempt_id,json.dumps(position)))
-        elif require_mode_armed and not cfg.dry_run and not single_dry:
-            raise PilotConflictError("pilot_not_dry_run", "Pilot dry_run mode is not enabled")
+        else:
+            if require_mode_armed and not cfg.dry_run and not single_dry:
+                raise PilotConflictError("pilot_not_dry_run", "Pilot dry_run mode is not enabled")
+            if cfg.pilot_policy == PILOT_POLICY_V2:
+                # Rehearse the same hard ceilings. Unknown costs stay unknown and grant nothing.
+                stakes = tuple(leg.get("planned_cents") for leg in decision[2]) if decision else ()
+                try:
+                    live.check_pilot_stakes(stakes, (0, 0))
+                except live.NetVeto as exc:
+                    raise PilotPreconditionError(exc.reason_code, reasons=[exc.reason_code]) from None
 
         self._conn.execute(
             "INSERT INTO pilot_attempts("
@@ -3310,6 +3536,14 @@ class PilotStore:
                 if self._conn.execute("SELECT 1 FROM pilot_finance_v1_reservations WHERE reservation_id=?",
                                       (attempt_id,)).fetchone():
                     self._conn.execute("UPDATE pilot_config SET live_enabled=0,dry_run=0 WHERE id=1")
+                elif self._conn.execute("SELECT 1 FROM pilot_finance_v2_reservations WHERE reservation_id=?",
+                                        (attempt_id,)).fetchone():
+                    # Only a proven terminal end keeps the pilot armed for the next plan.
+                    if self._unsafe_attempt_tx(only=attempt_id) and not self._read_config_tx().halted:
+                        self._write_halt_tx(PilotAnomalyCode.UNCERTAIN.value, "previous_attempt_unresolved",
+                                            ts, attempt_id)
+                    elif status == PilotAttemptStatus.FAILED:
+                        self._conn.execute("UPDATE pilot_config SET live_enabled=0,dry_run=0 WHERE id=1")
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:

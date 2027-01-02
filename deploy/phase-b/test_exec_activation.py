@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import fcntl
+from contextlib import ExitStack
 import importlib.machinery
 import importlib.util
 import os
@@ -20,6 +21,8 @@ ROOT = Path(__file__).resolve().parent / "pilot-broker"
 GUARD = "surebet-server-collection-guard.service"
 SOCKET = "surebet-phase-b-exec-broker.socket"
 SERVICE = "surebet-phase-b-exec-broker.service"
+AUTH_SOCKET = "surebet-phase-b-pilot-authorization.socket"
+AUTH_SERVICE = "surebet-phase-b-pilot-authorization.service"
 HOOK = Path(GUARD + ".d/60-phase-b-exec.conf")
 UNIX_HEADER = b"Num       RefCount Protocol Flags    Type St Inode Path\n"
 
@@ -33,6 +36,187 @@ def load(name):
 
 
 class ExecAdmission(unittest.TestCase):
+    def test_guard_after_delivery_allows_only_bound_recovery_before_finish(self):
+        from surebet.execution import tests_broker_financial as fixture
+        for fault in ("dispatch_stop", "history_accept1", "history_reject2", "reject2"):
+            with self.subTest(fault=fault), ExitStack() as stack:
+                lab = fixture.BrokerFinancial()
+                stack.callback(lab.doCleanups)
+                lab.setUp()
+                original = fixture.broker.ExecBrokerHandler.handle
+                replies, foreign, attempts = [], [], []
+
+                def handle(handler, req):
+                    if req["op"] == "start_attempt":
+                        attempts.append(handler)
+                    if req["op"] in ("cancel_leg_online", "query_ticket_status"):
+                        for changed in (dict(attempt_id="foreign"), dict(attempt_id=None),
+                                        dict(request=dict(req["request"], ticket_id="foreign"))):
+                            foreign.append(original(handler, dict(req, **changed)).get("error"))
+                        with patch.object(handler, "_emergency", return_value=True):
+                            foreign.append(original(handler, req).get("error"))
+                    reply = original(handler, req)
+                    if req["op"] == "submit_leg" and len(lab.presses) == (2 if fault.endswith("2") else 1):
+                        handler._stopping = lambda: True
+                    if req["op"] in ("cancel_leg_online", "query_ticket_status"):
+                        replies.append((req["op"], reply.get("ok")))
+                        foreign.append(original(handler, req).get("error"))  # no retry
+                        if req["op"] == "cancel_leg_online":
+                            query = dict(req, op="query_ticket_status", request=dict(req["request"], leg=None))
+                            foreign.append(original(handler, query).get("error"))  # already complete
+                    return reply
+
+                with patch.object(fixture.broker.ExecBrokerHandler, "handle", handle):
+                    result, journal, adapters = lab._socket_attempt(fault)
+                self.assertEqual(len(attempts), 1)
+                self.assertIsNone(attempts[0]._active_attempt_id)
+                self.assertEqual(lab.presses, lab.pair[:2 if fault.endswith("2") else 1])
+                if fault.startswith("history"):
+                    self.assertTrue(result.halt_triggered)
+                    self.assertEqual(replies, [("query_ticket_status", True)])
+                    self.assertEqual(len(lab.queries), 1)
+                else:
+                    self.assertEqual(replies, [("cancel_leg_online", True)])
+                    self.assertEqual(len(adapters[lab.pair[0]].cancel_calls), 1)
+                self.assertEqual(foreign, ["guard_stopped"] * (5 if fault.startswith("history") else 6))
+                journal.verify_execution_integrity(result.execution_id)
+
+    def test_managed_listener_requires_original_guard_even_at_first_rpc(self):
+        from surebet.server import phase_b_guard as guard
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        active = root / "active"
+        active.symlink_to(root)
+        with patch.object(guard, "ACTIVE", active):
+            self.assertTrue(guard.GuardLease(active).lost())
+            os.link(active, root / "admitted", follow_symlinks=False)
+            lease = guard.GuardLease(active)
+            self.assertFalse(lease.lost())
+            active.unlink()
+            active.symlink_to(root)
+            self.assertTrue(lease.lost())
+            self.assertTrue(guard.GuardLease(active).lost())
+
+    def test_auto_stop_waits_for_main_but_pending_emergency_interrupts_wait(self):
+        from surebet.server import phase_b_guard as guard
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        active = root / "active"
+        active.symlink_to(root)
+        os.link(active, root / "admitted", follow_symlinks=False)
+        events = []
+
+        def wait(timeout):
+            events.append(timeout)
+            (root / "surebet-phase-b-exec-stop.pending.test").touch()
+            return False
+
+        with patch.object(guard, "ACTIVE", active), patch.object(guard, "RUN", root):
+            guard.wait_drain(wait, lambda: events.append("extend"))
+            self.assertEqual(events, [])
+            active.unlink()
+            guard.wait_drain(wait, lambda: events.append("extend"))
+            self.assertEqual(events, ["extend", 0.1])
+            self.assertTrue(guard.emergency())
+            guard.wait_drain(wait, lambda: events.append("extend"))
+            self.assertEqual(len(events), 2)
+
+    def test_auto_stop_wait_is_bounded_even_if_client_never_finishes(self):
+        from surebet.server import phase_b_guard as guard
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        wait = Mock(return_value=False)
+        with (patch.object(guard, "ACTIVE", root / "absent"), patch.object(guard, "RUN", root),
+              patch.object(guard.time, "monotonic", side_effect=[100, 101, 251])):
+            guard.wait_drain(wait, Mock())
+        wait.assert_called_once()
+
+    def test_exact_host_limits_and_missing_or_ambiguous_measurements(self):
+        broker = load("phaseb-exec-broker")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cpu, mem = root / "cpu", root / "mem"
+        pool = broker._WarmBrowserPoolManager(
+            profiles_dir=root, proxy_config="", chrome_bin="", cpu_psi_path=str(cpu), meminfo_path=str(mem))
+        low = "some avg10=34.99 avg60=2.00 avg300=0.00 total=1\n"
+        enough = "MemAvailable: 9437184 kB\n"
+        cpu.write_text(low)
+        mem.write_text(enough)
+        self.assertTrue(pool.check_host_guard()[0])
+        for value in ("MemAvailable: 9437183 kB\n", enough * 2, enough.replace("kB", "B"), "", None):
+            mem.write_text(value) if value is not None else mem.unlink()
+            with self.subTest(mem=value):
+                self.assertEqual(pool.check_host_guard()[:2], (False, "mem_guard"))
+        mem.write_text(enough)
+        for value in (low.replace("34.99", "35.00"), low * 2, low.replace("34.99", "nan"),
+                      "some avg10=1 avg10=50\n", "", None):
+            cpu.write_text(value) if value is not None else cpu.unlink()
+            with self.subTest(cpu=value):
+                self.assertEqual(pool.check_host_guard()[:2], (False, "cpu_psi_guard"))
+
+    def test_guard_lost_before_audit_commit_refuses_even_dry_run(self):
+        broker = load("phaseb-exec-broker")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pool = Mock(spec=["check_host_guard", "close_browser"])
+        pool.check_host_guard.return_value = (True, "", "")
+        handler = broker.ExecBrokerHandler(browser_manager=pool, audit_dir=root, lock_file=str(root / "lock"))
+        self.addCleanup(handler.cleanup_all)
+        handler._stopping = lambda: (root / "audit-started").exists()
+        start = handler._audit_store.start_attempt
+
+        def lose_guard(**kwargs):
+            result = start(**kwargs)
+            (root / "audit-started").touch()
+            return result
+
+        with patch.object(handler._audit_store, "start_attempt", side_effect=lose_guard):
+            reply = handler.handle({"op": "start_attempt", "attempt_id": "audit_stop", "dry_run": True})
+        self.assertFalse(reply["ok"])
+        self.assertTrue((root / "audit-started").exists())
+        self.assertIsNone(handler._active_attempt_id)
+        self.assertIsNone(handler._lock_fd)
+
+    def test_guard_loss_keeps_only_owner_cleanup_across_new_connections(self):
+        import json
+        broker = load("phaseb-exec-broker")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        active = root / "active"
+        active.mkdir()
+        pool = Mock(spec=["check_host_guard", "close_browser"])
+        pool.check_host_guard.return_value = (True, "", "")
+        handler = broker.ExecBrokerHandler(browser_manager=pool, audit_dir=root, lock_file=str(root / "lock"))
+        listener = Mock()
+        replies = []
+        requests = [
+            {"op": "start_attempt", "attempt_id": "offline_first", "dry_run": True},
+            {"op": "start_attempt", "attempt_id": "offline_next", "dry_run": True},
+            {"op": "finish_attempt", "attempt_id": "offline_next"},
+            {"op": "submit_leg", "attempt_id": "offline_first"},
+            {"op": "warm_sync", "desired_warm": True, "halted": False},
+            {"op": "record_step", "attempt_id": "offline_first", "step": {"action": "stop"}},
+            {"op": "finish_attempt", "attempt_id": "offline_first"},
+        ]
+
+        def accept():
+            idx = len(replies)
+            if idx == 1:
+                active.rename(root / "old")
+            elif idx == 2:
+                active.mkdir()  # a replacement guard cannot re-arm this listener
+            peer, conn = socket.socketpair()
+            self.addCleanup(peer.close)
+            self.addCleanup(conn.close)
+            peer.sendall(json.dumps(requests[idx]).encode() + b"\n")
+            replies.append(peer)
+            return conn, None
+
+        listener.accept.side_effect = accept
+        with (patch.object(broker.signal, "signal"), patch.object(broker, "ThreadPoolExecutor") as threads):
+            threads.return_value.submit.side_effect = lambda fn, *args: fn(*args)
+            self.assertEqual(broker.serve_forever(listener, handler, {os.geteuid()}, guard=active), 0)
+        self.assertEqual(len(replies), len(requests))
+        results = [json.loads(peer.recv(16384)) for peer in replies]
+        self.assertEqual([r["ok"] for r in results], [True, False, False, False, False, True, True])
+        self.assertEqual(results[1]["error"], "guard_stopped")
+        self.assertIsNone(handler._active_attempt_id)
+        self.assertIsNone(handler._lock_fd)
+
     def test_local_client_roundtrip_then_guard_loss_closes_listener(self):
         broker = load("phaseb-exec-broker")
         with (tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=True),
@@ -152,13 +336,16 @@ class ExecUnits(unittest.TestCase):
         self.ops.LOCK = base / "lock"
         self.ops.BROKER = base / "phaseb-exec-broker"
         shutil.copyfile(ROOT / "phaseb-exec-broker", self.ops.BROKER)
+        self.ops.GUARD_HELPER = base / "phase_b_guard.py"
+        shutil.copyfile(ROOT.parents[2] / "surebet/server/phase_b_guard.py", self.ops.GUARD_HELPER)
         self.ops.SOCKET_PATH = base / "exec-broker.sock"
+        self.ops.AUTH_PATH = base / "authorization.sock"
         self.ops.UNIX_TABLE = base / "unix"
         self.ops.UNIX_TABLE.write_bytes(UNIX_HEADER + b"0000: 00000002 00000000 00000000 0001 01 44\n")
         self.ops.CGROUP_ROOT = base / "cgroup"
         self.ops.CGROUP_ROOT.mkdir()
         (self.ops.CGROUP_ROOT / "cgroup.controllers").write_text("cpu memory pids\n")
-        self.properties = {SOCKET: {}, SERVICE: {}}
+        self.properties = {SOCKET: {}, SERVICE: {}, AUTH_SOCKET: {}, AUTH_SERVICE: {}}
         self.commands = []
         self.states = {GUARD: "inactive"}
         self.load_states = {}
@@ -171,7 +358,7 @@ class ExecUnits(unittest.TestCase):
                     unit = args[-1]
                     values = {"ActiveState": self.states.get(unit, "inactive"), "ControlPID": "0",
                               "Job": "", "ControlGroup": "", "StateChangeTimestampMonotonic": "123"}
-                    if unit == SERVICE:
+                    if unit in (SERVICE, AUTH_SERVICE):
                         values["MainPID"] = "0"
                     values.update(self.properties[unit])
                     return "\n".join(f"{key}={value}" for key, value in values.items()
@@ -209,6 +396,36 @@ class ExecUnits(unittest.TestCase):
 
     def apply(self, action):
         self.ops.main([action, "--apply"])
+
+    def test_authority_pair_installed_checked_stopped_and_masked_with_exec(self):
+        self.arm_fixture()
+        for unit in (AUTH_SOCKET, AUTH_SERVICE):
+            target = self.units / unit
+            self.assertTrue(target.is_file(), unit)
+            data = target.read_bytes()
+            target.write_bytes(b"old")
+            with self.assertRaises(SystemExit):
+                self.apply("start")
+            target.write_bytes(data)
+        self.assertNotIn(("start", SOCKET), self.commands)
+        self.apply("start")
+        self.states.update({AUTH_SOCKET: "active", AUTH_SERVICE: "active"})
+        self.apply("stop")
+        self.states[GUARD] = "inactive"
+        self.approval.unlink()
+        self.apply("rollback")
+        for unit in (AUTH_SOCKET, AUTH_SERVICE):
+            self.assertEqual(self.states[unit], "inactive")
+            self.assertEqual(os.readlink(self.units / unit), "/dev/null")
+
+    def test_authority_must_be_quiescent_before_replacement(self):
+        with patch.dict(self.properties[AUTH_SERVICE], MainPID="17"):
+            self.assert_stop_blocked("install")
+        self.ops.AUTH_PATH.touch()
+        self.assert_stop_blocked("rollback")
+        self.ops.AUTH_PATH.unlink()
+        self.ops.UNIX_TABLE.write_bytes(UNIX_HEADER + b"0000: 02 00 00 01 01 44 " + os.fsencode(self.ops.AUTH_PATH) + b"\n")
+        self.assert_stop_blocked()
 
     def test_install_never_arms_and_rollback_quarantines_even_with_old_client(self):
         self.ops.main(["install"])
@@ -259,6 +476,21 @@ class ExecUnits(unittest.TestCase):
         self.assertIn(("start", SOCKET), self.commands)
         self.assertTrue(self.approval.is_file())
         self.assertEqual(self.states[GUARD], "active")
+
+    def test_start_rejects_mismatched_helper_and_does_not_interrupt_active_broker(self):
+        self.apply("install")
+        self.approval.touch()
+        self.active.mkdir()
+        self.states[GUARD] = "active"
+        self.states[SOCKET] = self.states[SERVICE] = "active"
+        with patch.object(self.ops, "intent", side_effect=AssertionError("would issue emergency STOP")):
+            with self.assertRaises(SystemExit):
+                self.apply("start")
+        self.states[SOCKET] = self.states[SERVICE] = "inactive"
+        self.ops.GUARD_HELPER.write_bytes(b"old")
+        with self.assertRaises(SystemExit):
+            self.apply("start")
+        self.assertNotIn(("start", SOCKET), self.commands)
 
     def test_stop_does_not_need_guard_or_change_approval(self):
         self.approval.touch()
@@ -707,11 +939,11 @@ def fake(*args):
         os._exit(73)
     if args[0] != 'show':
         raise AssertionError(args[0])
-    return {'NeedDaemonReload': 'no', 'ActiveState': 'active', 'Requisite': sys.argv[2],
+    return {'NeedDaemonReload': 'no', 'ActiveState': 'active' if args[-1] == sys.argv[2] else 'inactive', 'Requisite': sys.argv[2],
             'StopPropagatedFrom': sys.argv[2],
             'DropInPaths': str(base / 'units' / sys.argv[3]) if args[-1] == sys.argv[2] else ''}[args[-2]]
 ops.__globals__.update(LOCK=base/'lock', APPROVAL=base/'approval', ACTIVE=base/'active',
-                       UNITS=base/'units', BROKER=base/'phaseb-exec-broker', ctl=fake)
+                       UNITS=base/'units', BROKER=base/'phaseb-exec-broker', GUARD_HELPER=base/'phase_b_guard.py', ctl=fake)
 os.geteuid = lambda: 0
 ops(['start', '--apply'])
 """

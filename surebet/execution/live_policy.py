@@ -8,7 +8,7 @@ approvals, timestamps and limits. Legacy gross quotes are not net evidence.
 from fractions import Fraction
 from math import isfinite
 from .calculator import CapSpec, NetVeto, _fraction_floor_decimal_4, _net_price, completed_outcomes
-from .pilot_contracts import LIVE_CAPABILITIES, permits_leg
+from .pilot_contracts import LIVE_CAPABILITIES, PILOT_V2_LIMITS, PilotLimits, permits_leg
 from .policy import OpenExposure, same_event, extract_direction, _is_swapped_orientation, _align_dir, _norm_team
 
 
@@ -44,6 +44,19 @@ def valid_pair(pair, mode):
             and (mode != 'DRY_RUN' or pair in PILOT_DRY_PAIRS))
 
 
+def pilot_pairs_from_wire(rows):
+    """Ordered broker capabilities. A partial or contradictory report grants nothing."""
+    if type(rows) is not list or len(rows) > len(LIVE_CAPABILITIES) ** 2:
+        return ()
+    pairs = []
+    for row in rows:
+        if (type(row) is not list or not all(type(b) is str for b in row)
+                or not valid_pair(row, "LIVE") or tuple(row) in pairs):
+            return ()
+        pairs.append(tuple(row))
+    return tuple(pairs)
+
+
 def default_policy():
     return dict(min_roi_bp=100, global_eur=400, books={
         b: dict(enabled=b in ('FortunaSK', 'NikeSK'), daily=5, max_eur=25, exposure_eur=125)
@@ -73,10 +86,31 @@ def cap(p, pair):
     return min((p['books'][b]['max_eur'] if b in enabled(p) else 0 for b in pair), default=0)
 
 
-def fresh_hedge(accepted, confirmed, now, kickoff):
+def pilot_limits(p, pair):
+    """Intersect the owner's policy with the fixed v2 ceilings; never widen either."""
+    top = PILOT_V2_LIMITS
+    total = min(cap(p, pair) * 100, top.total_cents)
+    return PilotLimits(total, max(0, min(top.leg_cents, total - 100)),
+                       min(top.daily_tickets, *(p['books'][b]['daily'] for b in pair)),
+                       top.attempt_loss_cents, top.daily_loss_cents, max(p['min_roi_bp'], top.min_roi_bp))
+
+
+def check_pilot_stakes(stakes, costs, limits=PILOT_V2_LIMITS):
+    """Whole euros, both ceilings and the full loss of the attempt including costs."""
+    if (len(stakes) != 2 or any(type(s) is not int or s < 100 or s % 100 or s > limits.leg_cents for s in stakes)
+            or sum(stakes) > limits.total_cents):
+        raise NetVeto("stake_limit")
+    if len(costs) != 2 or any(type(c) is not int or c < 0 for c in costs):
+        raise NetVeto("fees_unknown")
+    if sum(stakes) + sum(costs) > limits.attempt_loss_cents:
+        raise NetVeto("attempt_loss_limit")
+
+
+def fresh_hedge(accepted, confirmed, now, kickoff, *, pilot_v2=False):
     # After the first fill, only the re-read of the hedge can prove its price.
     return (all(type(t) in (float, int) and isfinite(t) for t in (accepted, confirmed, now, kickoff))
-            and 0 < accepted <= confirmed <= now < min(confirmed + 15, kickoff))
+            and 0 < accepted <= confirmed <= now < kickoff
+            and (pilot_v2 is True or now < confirmed + 15))
 
 
 def eligible(net, total, bp):

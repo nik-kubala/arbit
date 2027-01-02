@@ -1018,6 +1018,47 @@ class PilotRoutesTest(unittest.TestCase):
                 # Verify no bridge actions occurred during any denied request
                 self.assertEqual(bridge.calls, [])
 
+    def test_v2_status_preserves_unrelated_stop_but_requires_one_fresh_costed_pair(self):
+        now = time.time()
+        sessions = {b: dict(status="logged_in", logged_in=True, healthy=True, last_checked_at=now)
+                    for b in ("FortunaSK", "NikeSK")}
+        raw = dict(pilot_policy="pilot_policy/v2", master_env_live_allowed=True, sessions=sessions,
+                   enabled_books=["FortunaSK", "NikeSK", "Tipos"], pilot_live_pairs=[["FortunaSK", "NikeSK"]])
+        def status():
+            return _normalize_status_response(raw, now_ts=now, access_check=lambda b: b == "Tipos")
+        self.assertTrue(status()["can_enable_live"])
+        self.assertTrue(status()["sessions"]["Tipos"]["access_stopped"])
+        raw["pilot_live_pairs"] = [["FortunaSK", "Tipos"]]
+        self.assertFalse(status()["can_enable_live"])
+        raw.pop("pilot_live_pairs")
+        self.assertFalse(status()["can_enable_live"])
+
+    def test_policy_switch_projects_effective_limits_without_changing_legacy_or_arming(self):
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            _, store, _, _, _, routes = self._make_stack(root, env_live="0")
+            original = store.live_policy()
+            original["books"]["NikeSK"].update(daily=1, max_eur=10)
+            original["books"]["Tipos"].update(daily=5, max_eur=45)
+            store.set_live_policy(original)
+            with _running_server(routes) as port:
+                for version in ("pilot_policy/v2", "legacy_micro/v1"):
+                    code, _, raw = _call(port, "POST", "/api/pilot/config", {"pilot_policy": version},
+                                         headers=POST_CREDS)
+                    self.assertEqual(code, 200)
+                    response = json.loads(raw)["status"]
+                    self.assertEqual(response["pilot_policy"], version)
+                    self.assertFalse(response["live_enabled"])
+                    self.assertEqual(store.live_policy(), original)
+                    self.assertEqual(response["live_policy"]["books"]["NikeSK"], original["books"]["NikeSK"])
+                    if version == "pilot_policy/v2":
+                        row = response["live_policy"]["books"]["Tipos"]
+                        self.assertEqual((row["daily"], row["max_eur"]), (3, 25))
+                        self.assertEqual(response["pilot_tickets_today"]["Tipos"], 0)
+                    else:
+                        self.assertEqual(response["live_policy"], original)
+
     def test_status_config_caps_interlocks_and_emergency_stop(self):
         with _tmp_dir() as tmp:
             root = Path(tmp).resolve()
@@ -4943,6 +4984,7 @@ class PilotRoutesTest(unittest.TestCase):
 
             writer = _Writer()
             arb = _make_arb(_Clock(now), writer=writer)
+            arb._incorrect_match_journal_path = str(root / "incorrect-match-journal.sqlite3")
             arb.run_once = lambda: 0.0  # type: ignore[method-assign]
             auth_file = root / "setup_owner.sha256"
             _write_auth(auth_file)
