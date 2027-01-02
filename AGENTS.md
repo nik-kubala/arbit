@@ -66,6 +66,7 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   (see the execution guide).
 - **DRY-RUN:** stav pripojenia a dispečera over cez `automation` v `/api/pilot/status`.
   Uložený režim sám nepotvrdzuje beh. Over cez `surebet.inspector.tests_pilot_routes`.
+  Oddelenie platobného tlačidla Fortuny od LIVE over cez `surebet.execution.adapters.tests_r36_submit`.
 - **Prefill:** `stake_prefill.filled=false` does not prove the field is empty. If `typing_started=true` and
   verification fails, warn the operator to check the stake manually and avoid submission. Never clear or retry.
   For external BetTracker tickets, HUD `event_name` is native and `outcome` follows Inspector order.

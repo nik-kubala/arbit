@@ -41,6 +41,8 @@
   jedna rezervácia. Viaže pokus, plán, náklady, limity a čas do najskoršej z hraníc: 120 s,
   platnosť sadzieb, identity a oba začiatky. Ďalší pokus potrebuje nové povolenie a bezpečne
   uzavretý predchádzajúci pokus. DRY posiela plán len na prípravu a overené upratanie.
+  Fortuna pri vypnutom LIVE pripúšťa v simulácii aj „ZAPLATIŤ A STAVIŤ“ s presnou sumou v eurách.
+  Takto pripravený tiket sa nedá použiť v LIVE ani po zmene názvu tlačidla.
   Aj pri ručnom DRY cez `trigger_dry_run_for_opportunity` vyžaduje v2 kontrolu `is_current`
   z pôvodnej snímky. Stiahnutá príležitosť nezaloží pokus.
 - Zostatky z prípravy pochádzajú zo stránky príslušného účtu (najviac 60 s). Dennú zálohu

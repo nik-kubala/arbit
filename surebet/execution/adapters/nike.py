@@ -639,8 +639,9 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         rows = self._driver.query_all(row_selector)
         if bet_id != market_id and not any(row.is_visible() for row in rows):
             rows = self._open_match_section(row_selector)
-        elif isinstance(self._driver, ActiveCdpPageDriver):
-            # The compact header can arrive first. It cannot supply an owned box.
+        if isinstance(self._driver, ActiveCdpPageDriver):
+            # An already open double-chance section can still be loading.
+            # The compact header alone cannot supply an owned box.
             for _ in range(15):
                 if any(row.is_visible() and not row.query_all(_NESTED_MARKET) for row in rows):
                     break

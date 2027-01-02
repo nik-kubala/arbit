@@ -229,14 +229,20 @@ _INITIAL_HIT_JS = """function(pt) {
 _STICKY_STAKE_COVER = """(field, [x, y, wrapper, modal]) => {
     const root = field.closest(wrapper);
     const hit = document.elementFromPoint(x, y);
+    // The label itself can cover the input. Only the known placement button
+    // may own that span; it is never a click target for this recovery.
+    const label = hit?.matches('button[data-test="betslip-placement-button"] > div > span');
+    const button = label ? hit.parentElement.parentElement : hit;
     const selector = 'input[data-test="betslip-payin-input"]';
     if (!field.isConnected || !field.matches(selector) || document.querySelectorAll(selector).length !== 1 ||
         !root || document.querySelectorAll(wrapper).length !== 1 ||
-        !hit || hit.localName !== 'button' || !root.contains(hit) || hit.closest(modal) ||
+        !button || button.localName !== 'button' || !root.contains(button) || hit.closest(modal) ||
+        (label && (getComputedStyle(button).position !== 'static' ||
+                   getComputedStyle(hit.parentElement).position !== 'static')) ||
         getComputedStyle(hit).position !== 'static') return false;
     const r = field.getBoundingClientRect();
     if (Math.abs(r.left + r.width / 2 - x) > .5 || Math.abs(r.top + r.height / 2 - y) > .5) return false;
-    for (let p = hit.parentElement; p && p !== root; p = p.parentElement) {
+    for (let p = button.parentElement; p && p !== root; p = p.parentElement) {
         const style = getComputedStyle(p);
         if (style.position === 'fixed' || p.contains(field)) return false;
         if (style.position === 'sticky') return p.localName === 'div' && style.bottom !== 'auto';
@@ -278,7 +284,7 @@ class _InitialHit(ActiveCdpElement):
         reason = result.get("reason")
         covered = (reason == "occluded" and result.get("portal") == {"present": False}
                    and result.get("close") == {"present": False}
-                   and (result.get("occluder") or {}).get("tag") == "button")
+                   and (result.get("occluder") or {}).get("tag") in ("button", "span"))
         if (reason == "target-changed" or covered) and self._call_on_remote(
                 _SINGLE_PAYIN_JS, [{"value": self.wrapper}]) is True:
             point = self._settled_payin_point(cx, cy)
@@ -890,6 +896,7 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
 
     BOOKMAKER = "FortunaSK"
     _submit_label_shows_stake = True
+    _dry_submit_amount_re = re.compile(r"ZAPLATIŤ A STAVIŤ ([1-9][0-9]*,[0-9]{2} €)")
     _payout_may_blur = True
     _requested_match_url: Optional[str] = None
     prepare_leg = _with_dismiss_context(BaseBrowserExecutionAdapter.prepare_leg, "PREPARE")

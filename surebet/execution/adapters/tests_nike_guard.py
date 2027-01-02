@@ -176,6 +176,29 @@ class NikeGuardTest(unittest.TestCase):
             self.assertEqual(len(boxes), 1)
         self.assertEqual(self.page.evaluate('clicks'), [])
 
+    def test_double_chance_waits_for_exact_detail_in_open_section(self):
+        from .tests_fortuna_guard import FortunaChromiumTests
+
+        row = ROW.replace("777", "52").replace("Trnava", "1X")
+        for final_id in ("555", "5550"):
+            with self.subTest(final_id=final_id):
+                self.document(HEADER + '''<div class="market-accordion">
+                    <button class="market-accordion-btn" aria-expanded="true">Zápas</button></div>''' + SLIP)
+                self.page.goto(URL)
+                adapter = NikeSKAdapter(FortunaChromiumTests._cdp_adapter(self).driver)
+
+                def hydrate(ms):
+                    if wait.call_count == 1:
+                        self.page.evaluate("row => document.body.insertAdjacentHTML('beforeend', row)",
+                                           row.replace("555", final_id))
+
+                with patch.object(adapter.driver, "wait_ms", side_effect=hydrate) as wait:
+                    _, boxes = adapter._find_selection_candidates(
+                        market="Zápas – dvojtip", selection="1X", market_id="555/double", selection_id="52")
+                    self.assertEqual(len(boxes), int(final_id == "555"))
+                    self.assertEqual(wait.call_count, 1 if final_id == "555" else 15)
+                self.assertEqual(self.page.evaluate("clicks"), [])
+
     def test_six_field_title_binds_event_market_and_tip(self):
         event = 'Slovan – Trnava'
         market = 'Slovan - Trnava: Obaja dajú gól 1.pol.'
