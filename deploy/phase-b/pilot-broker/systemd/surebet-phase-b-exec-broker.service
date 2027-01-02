@@ -42,7 +42,8 @@ CPUAccounting=yes
 CPUWeight=10
 IOWeight=10
 Nice=10
-TasksMax=512
+# Chromium worker threads share the broker cgroup with its RPC and cleanup workers.
+TasksMax=1024
 OOMPolicy=kill
 OOMScoreAdjust=500
 UMask=0077

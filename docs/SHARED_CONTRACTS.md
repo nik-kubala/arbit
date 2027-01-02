@@ -2,6 +2,12 @@
 
 ## Exekúcia – potvrdenie tiketu a obnova
 
+- `GET /api/pilot/status` odlišuje uložený režim od `automation.state`.
+  `ready` vyžaduje pripojený a bežiaci dispečer aj službu bez blokácie.
+  `connecting` čaká na synchronizáciu po štarte, `saved_not_running` označuje nefunkčné
+  spojenie alebo chýbajúci dispečer. Stav `halted` má prednosť. Pripravenosť automatiky
+  negarantuje dostupnosť konkrétnej dvojice. Obsadený prehliadač nesmie zdržať stav ostatných.
+
 - LIVE pilot: `settlement_proof/v1` vyžaduje všetkých 13 stavov `exception_status`, explicitné prázdne
   `risk_codes` aj publikačné `settlement_risk_codes`. `event.pilot_plan` v PLAN a snímke uchováva
   rovnaký dôkaz, vrstvy a nezávislé natívne údaje oboch výberov v poradí podania vrátane verzií

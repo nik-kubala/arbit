@@ -91,6 +91,12 @@ Pri ukončení čaká na rozpracované operácie, ale ich dokončenie nie je zar
 `KillMode=control-group` posiela SIGTERM aj podprocesom; po `TimeoutStopSec=15s` môže nasledovať
 SIGKILL. Pri neistom výsledku zachovaj HALT, over stav a podanie neopakuj.
 Session, audit a PREMATCH majú vlastný životný cyklus.
+Samostatný exec broker potrebuje pre súbežné profily a obsluhu RPC aj rezervu vlákien
+(`TasksMax=1024`). Pred aktiváciou over aj kapacitu nadradeného slice a `pids.events`.
+Pri prechode z dočasnej úpravy kapacity po overenom STOP archivuj iba vlastné
+`50-TasksMax.conf` z runtime konfigurácie, načítaj jednotky znova a over ich zhodu.
+Po prepnutí vydania skontroluj aj prípadné staré verziové drop-iny exec služby.
+Kým sa obsah `current` nezhoduje s celým schváleným vydaním, ich väzby neodstraňuj.
 
 Použi `pilot-broker/phaseb-exec-units AKCIA` z overenej verzie Phase B (systemd ≥ 249). Bez `--apply`
 je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu jednotiek a kontrolu návratu.
