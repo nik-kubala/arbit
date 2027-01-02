@@ -282,7 +282,7 @@ class _InitialHit(ActiveCdpElement):
         if (reason == "target-changed" or covered) and self._call_on_remote(
                 _SINGLE_PAYIN_JS, [{"value": self.wrapper}]) is True:
             point = self._settled_payin_point(cx, cy)
-            if point != (cx, cy) and self._call_on_remote(
+            if (reason == "target-changed" or point != (cx, cy)) and self._call_on_remote(
                     _SINGLE_PAYIN_JS, [{"value": self.wrapper}]) is True:
                 cx, cy = point
                 result = self._call_on_remote(_INITIAL_HIT_JS, [{"value": [cx, cy]}])

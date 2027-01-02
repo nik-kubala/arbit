@@ -148,6 +148,34 @@ class NikeGuardTest(unittest.TestCase):
         self.assertIn('bet-left', dom)
         self.assertEqual(self.adapter.submit_leg(result).status, AdapterSubmitStatus.DRY_RUN_HALT)
 
+    def test_compact_copy_does_not_end_the_wait_for_a_visible_detail(self):
+        from .tests_fortuna_guard import FortunaChromiumTests
+
+        compact = ROW.replace('class="bet-left"', 'title="Zápas | Bet ID: 555"')
+        self.document(HEADER + compact + SLIP)
+        self.page.goto(URL)
+        adapter = NikeSKAdapter(FortunaChromiumTests._cdp_adapter(self).driver)
+        adapter._audit_market = adapter._audit_market_selectors('Zápas', '555', '777')
+        snapshot = adapter._capture_dom_html(adapter.selectors.market_container_selectors)
+        with self.subTest(stage='audit'):
+            self.assertIn('Bet ID: 555', snapshot)
+            self.assertNotIn('bet-left', snapshot)
+
+        def hydrate(ms):
+            self.assertEqual(ms, 50)
+            if wait.call_count == 1:
+                self.page.evaluate("row => document.body.insertAdjacentHTML('beforeend', row)",
+                                   ROW.replace('<section ', '<section hidden '))
+            elif wait.call_count == 2:
+                self.page.locator('section').last.evaluate('row => row.hidden=false')
+
+        with patch.object(adapter.driver, 'wait_ms', side_effect=hydrate) as wait:
+            _, boxes = adapter._find_selection_candidates(
+                market='Zápas', selection='Trnava', market_id='555', selection_id='777')
+            self.assertEqual(wait.call_count, 2)
+            self.assertEqual(len(boxes), 1)
+        self.assertEqual(self.page.evaluate('clicks'), [])
+
     def test_six_field_title_binds_event_market_and_tip(self):
         event = 'Slovan – Trnava'
         market = 'Slovan - Trnava: Obaja dajú gól 1.pol.'

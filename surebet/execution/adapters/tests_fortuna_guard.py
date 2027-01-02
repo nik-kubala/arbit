@@ -674,7 +674,7 @@ class FortunaChromiumTests(unittest.TestCase):
         from .fortuna import _dismiss_context
 
         self.page.set_viewport_size({"width": 1279, "height": 776})
-        for case in ("precheck", "after_hit", "replaced", "still_moving", "dialog"):
+        for case in ("precheck", "after_hit", "returned", "replaced", "still_moving", "dialog"):
             with self.subTest(case=case):
                 self.page.set_content("""
                     <style>body{margin:0} input,button{box-sizing:border-box;display:block;
@@ -711,10 +711,23 @@ class FortunaChromiumTests(unittest.TestCase):
                         };
                     }
                 }""", case)
+                waits = []
+
+                def move_between_measurements(ms):
+                    waits.append(ms)
+                    if case == "returned" or case == "still_moving":
+                        offset = 0 if case == "returned" else len(waits) + 8
+                        self.page.locator("input").evaluate(
+                            "(el, offset) => el.style.transform = 'translateY(' + offset + 'px)'", offset)
+
                 token = _dismiss_context.set((adapter, None, "LEG1", "PREPARE", []))
                 try:
-                    xy, error = adapter._prepare_click_target(field)
-                    if case in ("precheck", "after_hit"):
+                    with patch.object(adapter.driver, "wait_ms", side_effect=move_between_measurements):
+                        xy, error = adapter._prepare_click_target(field)
+                    if case == "still_moving":
+                        self.assertEqual(waits, [40] * 6)
+                        self.assertIn("Unstable pay-in", error)
+                    if case in ("precheck", "after_hit", "returned"):
                         self.assertIsNone(error)
                         self.assertEqual(self.page.evaluate("p=>document.elementFromPoint(...p).tagName", xy), "INPUT")
                         self.assertEqual(self.page.evaluate("scrolls"), 1)

@@ -578,7 +578,8 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
 
     def _audit_market_selectors(self, market, market_id, selection_id):
         if market_id and re.fullmatch(r"[0-9]+(?:/double)?", market_id):
-            return (_bet_rows(market_id.removesuffix("/double")) + f":not(:has({_NESTED_MARKET}))",)
+            rows = _bet_rows(market_id.removesuffix("/double"))
+            return (rows + f":not(:has({_NESTED_MARKET}))", rows)
         return ()
 
     def _open_match_section(self, row_selector):
@@ -638,13 +639,13 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
         rows = self._driver.query_all(row_selector)
         if bet_id != market_id and not any(row.is_visible() for row in rows):
             rows = self._open_match_section(row_selector)
-        elif not rows and isinstance(self._driver, ActiveCdpPageDriver):
-            # The SPA is "ready" with its first market; ours can hydrate a moment later.
+        elif isinstance(self._driver, ActiveCdpPageDriver):
+            # The compact header can arrive first. It cannot supply an owned box.
             for _ in range(15):
+                if any(row.is_visible() and not row.query_all(_NESTED_MARKET) for row in rows):
+                    break
                 self._driver.wait_ms(50)
                 rows = self._driver.query_all(row_selector)
-                if rows:
-                    break
         self._market_seen = bool(rows)
         matched: list[BrowserElement] = []
         seen_nodes: set[Any] = set()
