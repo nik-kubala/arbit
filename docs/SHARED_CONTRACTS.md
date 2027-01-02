@@ -18,7 +18,8 @@
   bez aktívneho pokusu a otvorených podaní. Výber prežije reštart, zapnutie LIVE nie.
   Stav vracia `pilot_policy`, `pilot_policy_limits` a `pilot_live_pairs`. Ide o usporiadané
   dvojice so spoločným overením brokera, účtov, relácií, politiky a prístupov. Pri zapínaní
-  sa kontrola opakuje. Každý trh vyžaduje vlastné platné náklady.
+  sa kontrola opakuje. Každý trh vyžaduje vlastné platné náklady. Čas pozorovania ani koniec
+  platnosti dokladu nesmú byť skoršie ako pri rezervácii.
 - `pilot_plan/v2`: dve rôzne kancelárie, zhodný šport a trh, úplné pokrytie, natívne výbery,
   presné ceny ako `str(Fraction)` a celé eurá. Identita ≥60 %, rozdiel štartov ≤900 s.
   Chýbajúce overenie pravidiel a rozdiel pri odklade sú varovania. Konflikt identity, trhu
@@ -32,12 +33,15 @@
   jedna rezervácia. Viaže pokus, plán, náklady, limity a čas do najskoršej z hraníc: 120 s,
   platnosť sadzieb, identity a oba začiatky. Ďalší pokus potrebuje nové povolenie a bezpečne
   uzavretý predchádzajúci pokus. DRY posiela plán len na prípravu a overené upratanie.
+  Aj pri ručnom DRY cez `trigger_dry_run_for_opportunity` vyžaduje v2 kontrolu `is_current`
+  z pôvodnej snímky. Stiahnutá príležitosť nezaloží pokus.
 - Zostatky z prípravy pochádzajú zo stránky príslušného účtu (najviac 60 s). Dennú zálohu
   a 24 h kontrolu výpisu v2 nepoužíva na schválenie pokusu. Zápisy, kontrola rizika, otvorené
   spory a nezosúladené podania v BetTrackeri zostávajú záväzné.
 - Obe prípravy bežia súbežne. Po každom prijatí broker v tom istom RPC nezávisle prečíta
   detail tiketu. Klient overí oba doklady; pri neistote HALT bez opakovania. Po prijatí
-  prvej nohy znovu over druhú. Pri zmene kurzu druhej nohy prejdi na storno prvej.
+  prvej nohy znovu over druhú. Broker až do stisku vyžaduje presný kurz každej nepodanej
+  nohy. Pri zmene kurzu druhej nohy pred zámerom podania prejdi na storno prvej.
   Rezerva na storno je 5 s. Automatický Guard STOP uzavrie príjem; výnimku na dokončenie
   má len už prijatý pokus v2, so všetkými skoršími lehotami. Núdzový STOP ostáva účinný.
 

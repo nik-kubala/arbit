@@ -2337,10 +2337,20 @@ class PilotArbDispatcher:
         *,
         now_ts: float | None = None,
         allow_when_off: bool = False,
+        is_current: Callable[[str], bool] | None = None,
     ) -> PilotAttemptResult:
-        """Run one explicit DRY-RUN through the exact same conversion + engine path."""
+        """Run one explicit DRY-RUN. V2 needs the native snapshot's own currentness check."""
+        from .pilot_contracts import PILOT_POLICY_V2
+
         now = self._clock() if now_ts is None else float(now_ts)
-        opp = arb_opp_to_pilot_opportunity(raw_opp, now_ts=now)
+        v2 = self.pilot_v2_enabled()
+        if v2 != (raw_opp.get("pilot_policy") == PILOT_POLICY_V2):
+            self._raw_skip(raw_opp, "policy_changed", "DRY_RUN", now)
+            raise ValueError("policy_changed")
+        if v2 and not callable(is_current):
+            self._raw_skip(raw_opp, "snapshot_superseded", "DRY_RUN", now)
+            raise ValueError("snapshot_superseded")
+        opp = arb_opp_to_pilot_opportunity(raw_opp, now_ts=now, pilot_v2=v2)
         if opp is None:
             self._raw_skip(raw_opp, "conversion_rejected", "DRY_RUN", now)
             raise ValueError("Unsupported dry-run pair")
@@ -2350,14 +2360,22 @@ class PilotArbDispatcher:
                 attempt_id="", execution_id="", mode="DRY_RUN", status=PilotAttemptStatus.ABORTED,
                 execution_state=None, allowed=False, blocks=("access_stop",), reason="access_stop",
             )
-        if any(leg.confirmed_at is None for leg in opp.legs):
+        if not v2 and any(leg.confirmed_at is None for leg in opp.legs):
             self._raw_skip(raw_opp, "selection_proof_missing", "DRY_RUN", now)
             raise ValueError("selection_proof_missing")
+
+        def claim(_at: float) -> bool:
+            if not self.pilot_v2_enabled() or is_current(opp.opportunity_id) is not True:
+                return False
+            with self._lock:
+                return not self._stop
+
         try:
             result = self._engine.execute_opportunity(
                 opp, now_ts=now_ts, record_active_hours_skip=False,
                 allow_single_dry_run_when_off=allow_when_off is True,
                 expected_mode=None if allow_when_off is True else PilotMode.DRY_RUN.value,
+                **({"dispatch_claim": claim} if v2 else {}),
             )
         except Exception:
             self._raw_skip(raw_opp, "dispatch_error", "DRY_RUN", now)

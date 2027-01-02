@@ -96,6 +96,12 @@ class PilotDispatchV2(unittest.TestCase):
 
     def test_points_handicap_reaches_parallel_dry_preparation_before_revalidation(self):
         """A missing rule or stale confirmation must not lose a current Fortuna × Tipos handicap."""
+        self._handicap_rehearsal(manual=False)
+
+    def test_explicit_v2_dry_run_accepts_the_same_native_handicap_without_submit(self):
+        self._handicap_rehearsal(manual=True)
+
+    def _handicap_rehearsal(self, *, manual):
         from pathlib import Path
         import tempfile
         import threading
@@ -146,7 +152,18 @@ class PilotDispatchV2(unittest.TestCase):
                                   exec_client=client, clock=self.clock, env=env)
         dispatcher = PilotArbDispatcher(engine, clock=self.clock)
         self.addCleanup(dispatcher.stop)
-        result = dispatcher.process_batch([view], now_ts=now, is_current=current)
+        if manual:
+            with self.assertRaisesRegex(ValueError, "snapshot_superseded"):
+                dispatcher.trigger_dry_run_for_opportunity(view, now_ts=now)
+            for bad in (dict(view, pilot_policy="legacy_micro/v1"),
+                        dict(view, revalidation={"status": "invalidated"})):
+                with self.assertRaises(ValueError):
+                    dispatcher.trigger_dry_run_for_opportunity(bad, now_ts=now, is_current=current)
+            withdrawn = dispatcher.trigger_dry_run_for_opportunity(view, now_ts=now, is_current=lambda _: False)
+            self.assertIn("snapshot_superseded", withdrawn.blocks)
+            result = dispatcher.trigger_dry_run_for_opportunity(view, now_ts=now, is_current=current)
+        else:
+            result = dispatcher.process_batch([view], now_ts=now, is_current=current)
         self.assertIsNotNone(result, [skip["reason_code"] for skip in store.get_recent_skips()])
         self.assertEqual(result.status.value, "DRY_RUN_COMPLETE", result.reason)
         self.assertEqual([len(a.prepare_calls) for a in adapters.values()], [1, 1])
