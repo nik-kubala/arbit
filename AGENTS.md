@@ -142,8 +142,15 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 
 ## 5. T3 Code environments and delegation
 
-**Environments (T3 Connect):** coding, UI and local tests run in `MacBook Air` worktrees. `proxmox2` is strictly
-read-only during investigation and deployed only from clean merged `main`, one agent at a time.
+**Environments (T3 Connect):** coding, UI, git and fast targeted tests run in `MacBook Air` worktrees. `proxmox2`
+is strictly read-only during investigation and deployed only from clean merged `main`, one agent at a time.
+`oracle-test` (on-demand OCI ARM64 VM, 12 OCPU / 72 GB RAM, Ubuntu 24.04 + Docker via Tailscale SSH) is for heavy
+Docker builds, full/parallel test suites and compute-heavy offline runs via `oracle-exec "<cmd>"` (auto-starts
+the VM, one-way `rsync`s the current worktree into an isolated remote directory and holds a busy lock; pull back
+generated artifacts explicitly via `scp`). Reserve `oracle-test` for heavy runs only to stay within the 220 h/month
+free cap (`oracle-vm usage`); never sync secrets, raw HARs or production state to it, and never stop it with
+`poweroff`/`shutdown` (the watchdog sends OCI `SOFTSTOP` after 20 min idle, or run `oracle-vm stop`).
+
 
 **Tools**
 - Prefer T3 Code `delegate_task` over OpenCode's built-in `subagent`, so routing and tracking stay in T3 Code.
