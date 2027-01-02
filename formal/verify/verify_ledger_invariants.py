@@ -1342,6 +1342,15 @@ def main() -> int:
 
         verify_pilot_r35.run_ledger_r35_suites(stats)
 
+    v2_path = Path(__file__).resolve().parent / "verify_pilot_v2.py"
+    if (REPO_ROOT / "surebet" / "execution" / "pilot_ledger.py").is_file() and v2_path.is_file():
+        verify_dir = str(v2_path.parent)
+        if verify_dir not in sys.path:
+            sys.path.insert(0, verify_dir)
+        import verify_pilot_v2
+
+        verify_pilot_v2.run_ledger_v2_suites(stats)
+
     summary = {
         "domain": "Domain 4 — BetTracker Financial Ledger Invariants",
         "status": "PASS" if not stats.divergences else "FAIL",

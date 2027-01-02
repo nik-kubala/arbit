@@ -3758,6 +3758,753 @@ theorem micro_completion_consumed_after_ack (s : CrashFence) (a b : ExternalPosi
     riskPermit done a b .reserve phase n = false ∧ riskPermit done a b .press phase n = false := by
   simp [acknowledgeAlert, restartOff, spent, riskPermit]
 
+/-! ## 7. Pilot v2 Repeatable Reservations, Proven Terminal End, 3 Tickets/Book/Day & HALT -/
+
+inductive V2AttemptStatus where
+  | inProgress
+  | hedged
+  | stornoConfirmed
+  | aborted
+  | failed
+  | manualInterventionRequired
+  deriving Repr, DecidableEq
+
+inductive V2IntentOutcome where
+  | untouched
+  | pending
+  | accepted (obs : Nat)
+  | partialAccept (obs : Nat)
+  | rejected
+  | ambiguousSubmit
+  deriving Repr, DecidableEq
+
+structure V2Attempt where
+  aid : Nat
+  oppHash : Nat
+  book1 : PilotBook
+  book2 : PilotBook
+  s1 : Nat
+  s2 : Nat
+  costCents : Nat
+  status : V2AttemptStatus
+  leg1Intent : V2IntentOutcome
+  leg2Intent : V2IntentOutcome
+  stornoRefundCredited : Bool
+  crashResolved : Bool
+  deriving Repr, DecidableEq
+
+def v2IntentCountsDaily : V2IntentOutcome → Nat
+  | .untouched => 0
+  | .rejected => 0
+  | .pending => 1
+  | .accepted _ => 1
+  | .partialAccept _ => 1
+  | .ambiguousSubmit => 1
+
+def v2BookTickets : List V2Attempt → PilotBook → Nat
+  | [], _ => 0
+  | a :: rest, b =>
+      (if a.book1 = b then v2IntentCountsDaily a.leg1Intent else 0) +
+      (if a.book2 = b then v2IntentCountsDaily a.leg2Intent else 0) +
+      v2BookTickets rest b
+
+def v2AttemptProvenTerminal (a : V2Attempt) : Bool :=
+  if a.crashResolved then true
+  else match a.status with
+  | .hedged => (a.leg1Intent == .accepted a.s1) && (a.leg2Intent == .accepted a.s2)
+  | .stornoConfirmed =>
+      (match a.leg1Intent with
+       | .accepted o => decide (o ≤ a.s1)
+       | .partialAccept o => decide (o ≤ a.s1)
+       | _ => false) &&
+      (a.leg2Intent == .untouched || a.leg2Intent == .rejected) &&
+      a.stornoRefundCredited
+  | .aborted | .failed =>
+      (a.leg1Intent == .untouched || a.leg1Intent == .rejected) &&
+      (a.leg2Intent == .untouched || a.leg2Intent == .rejected)
+  | .inProgress | .manualInterventionRequired => false
+
+def v2AllProvenTerminal : List V2Attempt → Bool
+  | [] => true
+  | a :: rest => v2AttemptProvenTerminal a && v2AllProvenTerminal rest
+
+def v2HasOppHash : List V2Attempt → Nat → Bool
+  | [], _ => false
+  | a :: rest, h => (a.oppHash == h) || v2HasOppHash rest h
+
+def v2FindAttempt : List V2Attempt → Nat → Option V2Attempt
+  | [], _ => none
+  | a :: rest, aid => if a.aid = aid then some a else v2FindAttempt rest aid
+
+def v2UpdateAttempt : List V2Attempt → Nat → (V2Attempt → V2Attempt) → List V2Attempt
+  | [], _, _ => []
+  | a :: rest, aid, f =>
+      if a.aid = aid then f a :: rest else a :: v2UpdateAttempt rest aid f
+
+structure PilotV2LedgerState where
+  liveArmed : Bool
+  halted : Bool
+  overfillIncident : Bool
+  unresolvedCrash : Bool
+  activeAid : Option Nat
+  attempts : List V2Attempt
+  policyDailyCap : PilotBook → Nat
+  dailyLossCents : Nat
+  dailyLossCap : Nat
+
+def PilotV2LedgerState.init (policyDailyCap : PilotBook → Nat) (dailyLossCap : Nat) :
+    PilotV2LedgerState :=
+  { liveArmed := false
+    halted := false
+    overfillIncident := false
+    unresolvedCrash := false
+    activeAid := none
+    attempts := []
+    policyDailyCap := policyDailyCap
+    dailyLossCents := 0
+    dailyLossCap := min dailyLossCap 100000 }
+
+inductive PilotV2LedgerOp where
+  | armLive
+  | reserveAttempt (aid oppHash : Nat) (b1 b2 : PilotBook) (s1 s2 costCents : Nat)
+  | claimLeg1 (aid : Nat)
+  | resolveLeg1 (aid : Nat) (outcome : V2IntentOutcome)
+  | claimLeg2 (aid : Nat)
+  | resolveLeg2 (aid : Nat) (outcome : V2IntentOutcome)
+  | creditStornoRefund (aid : Nat)
+  | finishAttempt (aid : Nat) (st : V2AttemptStatus)
+  | recordOverfill
+  | crashDuringAttempt
+  | resolveCrash (aid : Nat)
+  | acknowledgeHalt
+  deriving Repr, DecidableEq
+
+def pilotV2LedgerStep (s : PilotV2LedgerState) (op : PilotV2LedgerOp) : PilotV2LedgerState :=
+  match op with
+  | .armLive =>
+      if !s.halted && !s.overfillIncident && !s.unresolvedCrash &&
+          s.activeAid.isNone && v2AllProvenTerminal s.attempts then
+        { s with liveArmed := true }
+      else s
+  | .reserveAttempt aid oppHash b1 b2 s1 s2 costCents =>
+      if s.liveArmed && !s.halted && !s.overfillIncident && !s.unresolvedCrash &&
+          s.activeAid.isNone && v2AllProvenTerminal s.attempts && !v2HasOppHash s.attempts oppHash &&
+          (b1 != b2) && (b1 != .synottip) &&
+          decide (100 ≤ s1 ∧ s1 ≤ 2400 ∧ 100 ≤ s2 ∧ s2 ≤ 2400 ∧
+            s1 + s2 + costCents ≤ 2500 ∧
+            v2BookTickets s.attempts b1 < min 3 (s.policyDailyCap b1) ∧
+            v2BookTickets s.attempts b2 < min 3 (s.policyDailyCap b2) ∧
+            s.dailyLossCents + s1 + s2 + costCents ≤ s.dailyLossCap) then
+        let recA : V2Attempt :=
+          { aid := aid, oppHash := oppHash, book1 := b1, book2 := b2,
+            s1 := s1, s2 := s2, costCents := costCents, status := .inProgress,
+            leg1Intent := .untouched, leg2Intent := .untouched,
+            stornoRefundCredited := false, crashResolved := false }
+        { s with activeAid := some aid, attempts := recA :: s.attempts }
+      else s
+  | .claimLeg1 aid =>
+      if s.activeAid == some aid && !s.halted && !s.overfillIncident && !s.unresolvedCrash then
+        match v2FindAttempt s.attempts aid with
+        | some a =>
+            if a.leg1Intent == .untouched &&
+                decide (v2BookTickets s.attempts a.book1 < min 3 (s.policyDailyCap a.book1)) then
+              { s with attempts := v2UpdateAttempt s.attempts aid (fun x => { x with leg1Intent := .pending }) }
+            else s
+        | none => s
+      else s
+  | .resolveLeg1 aid outcome =>
+      match v2FindAttempt s.attempts aid with
+      | some a =>
+          if a.leg1Intent == .pending then
+            let isAmb := outcome == .ambiguousSubmit
+            { s with
+              halted := s.halted || isAmb
+              liveArmed := if isAmb then false else s.liveArmed
+              attempts := v2UpdateAttempt s.attempts aid (fun x => { x with leg1Intent := outcome }) }
+          else s
+      | none => s
+  | .claimLeg2 aid =>
+      if s.activeAid == some aid && !s.halted && !s.overfillIncident && !s.unresolvedCrash then
+        match v2FindAttempt s.attempts aid with
+        | some a =>
+            if a.leg1Intent == .accepted a.s1 && a.leg2Intent == .untouched &&
+                decide (v2BookTickets s.attempts a.book2 < min 3 (s.policyDailyCap a.book2)) then
+              { s with attempts := v2UpdateAttempt s.attempts aid (fun x => { x with leg2Intent := .pending }) }
+            else s
+        | none => s
+      else s
+  | .resolveLeg2 aid outcome =>
+      match v2FindAttempt s.attempts aid with
+      | some a =>
+          if a.leg2Intent == .pending then
+            let isAmb := outcome == .ambiguousSubmit
+            { s with
+              halted := s.halted || isAmb
+              liveArmed := if isAmb then false else s.liveArmed
+              attempts := v2UpdateAttempt s.attempts aid (fun x => { x with leg2Intent := outcome }) }
+          else s
+      | none => s
+  | .creditStornoRefund aid =>
+      match v2FindAttempt s.attempts aid with
+      | some _ =>
+          { s with attempts := v2UpdateAttempt s.attempts aid (fun x => { x with stornoRefundCredited := true }) }
+      | none => s
+  | .finishAttempt aid st =>
+      if s.activeAid == some aid && st != .inProgress then
+        match v2FindAttempt s.attempts aid with
+        | some a =>
+            let upd := { a with status := st }
+            let proven := v2AttemptProvenTerminal upd
+            let attempts' := v2UpdateAttempt s.attempts aid (fun x => { x with status := st })
+            { s with
+              activeAid := none
+              attempts := attempts'
+              halted := s.halted || !proven
+              liveArmed := if !proven || st == .failed then false else s.liveArmed }
+        | none => s
+      else s
+  | .recordOverfill =>
+      { s with overfillIncident := true, halted := true, liveArmed := false }
+  | .crashDuringAttempt =>
+      { s with unresolvedCrash := true, halted := true, liveArmed := false, activeAid := none }
+  | .resolveCrash aid =>
+      match v2FindAttempt s.attempts aid with
+      | some _ =>
+          { s with
+            unresolvedCrash := false
+            halted := true
+            liveArmed := false
+            attempts := v2UpdateAttempt s.attempts aid (fun x => { x with crashResolved := true }) }
+      | none => s
+  | .acknowledgeHalt =>
+      if !s.overfillIncident && !s.unresolvedCrash && s.activeAid.isNone &&
+          v2AllProvenTerminal s.attempts then
+        { s with halted := false, liveArmed := false }
+      else
+        { s with liveArmed := false }
+
+def runPilotV2LedgerOps (s : PilotV2LedgerState) : List PilotV2LedgerOp → PilotV2LedgerState
+  | [] => s
+  | op :: rest => runPilotV2LedgerOps (pilotV2LedgerStep s op) rest
+
+private theorem v2IntentCountsDaily_le_one (o : V2IntentOutcome) :
+    v2IntentCountsDaily o ≤ 1 := by
+  cases o <;> simp [v2IntentCountsDaily]
+
+private theorem v2BookTickets_update_le_self
+    (attempts : List V2Attempt) (aid : Nat) (f : V2Attempt → V2Attempt) (b : PilotBook)
+    (hsameBooks : ∀ x, (f x).book1 = x.book1 ∧ (f x).book2 = x.book2)
+    (hle : ∀ x, x.aid = aid →
+      v2IntentCountsDaily (f x).leg1Intent ≤ v2IntentCountsDaily x.leg1Intent ∧
+      v2IntentCountsDaily (f x).leg2Intent ≤ v2IntentCountsDaily x.leg2Intent) :
+    v2BookTickets (v2UpdateAttempt attempts aid f) b ≤ v2BookTickets attempts b := by
+  induction attempts with
+  | nil => simp [v2UpdateAttempt, v2BookTickets]
+  | cons a rest ih =>
+    simp only [v2UpdateAttempt]
+    by_cases h : a.aid = aid
+    · simp only [if_pos h, v2BookTickets, (hsameBooks a).1, (hsameBooks a).2]
+      have ⟨h1, h2⟩ := hle a h
+      by_cases hb1 : a.book1 = b <;> by_cases hb2 : a.book2 = b <;> simp [hb1, hb2] <;> omega
+    · simp only [if_neg h, v2BookTickets]
+      omega
+
+private theorem v2BookTickets_update_leg1_pending
+    (ls : List V2Attempt) (aid : Nat) (a : V2Attempt) (b : PilotBook) (cap : Nat)
+    (hfl : v2FindAttempt ls aid = some a)
+    (hu : a.leg1Intent = .untouched)
+    (hbl : a.book1 = b → v2BookTickets ls b < cap)
+    (hcl : v2BookTickets ls b ≤ cap) :
+    v2BookTickets (v2UpdateAttempt ls aid (fun x => { x with leg1Intent := .pending })) b ≤ cap := by
+  induction ls with
+  | nil => simp [v2FindAttempt] at hfl
+  | cons x rest ih =>
+    simp only [v2UpdateAttempt]
+    by_cases hx : x.aid = aid
+    · simp only [v2FindAttempt, if_pos hx, Option.some.injEq] at hfl
+      subst hfl
+      simp only [if_pos hx, v2BookTickets] at hcl ⊢
+      by_cases h1b : x.book1 = b
+      · have hlt2 := hbl h1b
+        simp only [v2BookTickets, if_pos h1b, hu, v2IntentCountsDaily] at hlt2 ⊢
+        omega
+      · simp only [if_neg h1b] at hcl ⊢
+        omega
+    · simp only [v2FindAttempt, if_neg hx] at hfl
+      simp only [if_neg hx, v2BookTickets] at hcl ⊢
+      have hrest := ih hfl
+        (fun h1b => by
+          have hlt2 := hbl h1b
+          simp only [v2BookTickets] at hlt2
+          omega)
+        (by omega)
+      by_cases h1b : a.book1 = b
+      · have hlt2 := hbl h1b
+        simp only [v2BookTickets] at hlt2
+        -- Bounding the difference directly on the single updated entry
+        have hstep1 : ∀ (ys : List V2Attempt),
+            v2BookTickets (v2UpdateAttempt ys aid (fun z => { z with leg1Intent := .pending })) b ≤
+              v2BookTickets ys b + 1 := by
+          intro ys
+          induction ys with
+          | nil => simp [v2UpdateAttempt, v2BookTickets]
+          | cons y ys' ihy =>
+            simp only [v2UpdateAttempt]
+            by_cases hy : y.aid = aid
+            · simp only [if_pos hy, v2BookTickets]
+              have hc := v2IntentCountsDaily_le_one .pending
+              by_cases hb1 : y.book1 = b <;> simp [hb1] <;> omega
+            · simp only [if_neg hy, v2BookTickets]
+              omega
+        have hru := hstep1 rest
+        omega
+      · have hno : ∀ (ys : List V2Attempt),
+            v2FindAttempt ys aid = some a →
+            v2BookTickets (v2UpdateAttempt ys aid (fun z => { z with leg1Intent := .pending })) b =
+              v2BookTickets ys b := by
+          intro ys
+          induction ys with
+          | nil => intro h0; simp [v2FindAttempt] at h0
+          | cons y ys' ihy =>
+            intro hf'
+            simp only [v2UpdateAttempt]
+            by_cases hy : y.aid = aid
+            · simp only [v2FindAttempt, if_pos hy, Option.some.injEq] at hf'
+              subst hf'
+              simp only [if_pos hy, v2BookTickets, if_neg h1b]
+            · simp only [v2FindAttempt, if_neg hy] at hf'
+              simp only [if_neg hy, v2BookTickets, ihy hf']
+        rw [hno rest hfl]
+        omega
+
+private theorem v2BookTickets_update_leg2_pending
+    (ls : List V2Attempt) (aid : Nat) (a : V2Attempt) (b : PilotBook) (cap : Nat)
+    (hfl : v2FindAttempt ls aid = some a)
+    (hu : a.leg2Intent = .untouched)
+    (hbl : a.book2 = b → v2BookTickets ls b < cap)
+    (hcl : v2BookTickets ls b ≤ cap) :
+    v2BookTickets (v2UpdateAttempt ls aid (fun x => { x with leg2Intent := .pending })) b ≤ cap := by
+  induction ls with
+  | nil => simp [v2FindAttempt] at hfl
+  | cons x rest ih =>
+    simp only [v2UpdateAttempt]
+    by_cases hx : x.aid = aid
+    · simp only [v2FindAttempt, if_pos hx, Option.some.injEq] at hfl
+      subst hfl
+      simp only [if_pos hx, v2BookTickets] at hcl ⊢
+      by_cases h2b : x.book2 = b
+      · have hlt2 := hbl h2b
+        simp only [v2BookTickets, if_pos h2b, hu, v2IntentCountsDaily] at hlt2 ⊢
+        omega
+      · simp only [if_neg h2b] at hcl ⊢
+        omega
+    · simp only [v2FindAttempt, if_neg hx] at hfl
+      simp only [if_neg hx, v2BookTickets] at hcl ⊢
+      have hrest := ih hfl
+        (fun h2b => by
+          have hlt2 := hbl h2b
+          simp only [v2BookTickets] at hlt2
+          omega)
+        (by omega)
+      by_cases h2b : a.book2 = b
+      · have hlt2 := hbl h2b
+        simp only [v2BookTickets] at hlt2
+        have hstep1 : ∀ (ys : List V2Attempt),
+            v2BookTickets (v2UpdateAttempt ys aid (fun z => { z with leg2Intent := .pending })) b ≤
+              v2BookTickets ys b + 1 := by
+          intro ys
+          induction ys with
+          | nil => simp [v2UpdateAttempt, v2BookTickets]
+          | cons y ys' ihy =>
+            simp only [v2UpdateAttempt]
+            by_cases hy : y.aid = aid
+            · simp only [if_pos hy, v2BookTickets]
+              have hc := v2IntentCountsDaily_le_one .pending
+              by_cases hb2 : y.book2 = b <;> simp [hb2] <;> omega
+            · simp only [if_neg hy, v2BookTickets]
+              omega
+        have hru := hstep1 rest
+        omega
+      · have hno : ∀ (ys : List V2Attempt),
+            v2FindAttempt ys aid = some a →
+            v2BookTickets (v2UpdateAttempt ys aid (fun z => { z with leg2Intent := .pending })) b =
+              v2BookTickets ys b := by
+          intro ys
+          induction ys with
+          | nil => intro h0; simp [v2FindAttempt] at h0
+          | cons y ys' ihy =>
+            intro hf'
+            simp only [v2UpdateAttempt]
+            by_cases hy : y.aid = aid
+            · simp only [v2FindAttempt, if_pos hy, Option.some.injEq] at hf'
+              subst hf'
+              simp only [if_pos hy, v2BookTickets, if_neg h2b]
+            · simp only [v2FindAttempt, if_neg hy] at hf'
+              simp only [if_neg hy, v2BookTickets, ihy hf']
+        rw [hno rest hfl]
+        omega
+
+theorem pilotV2_next_attempt_requires_proven_terminal_end
+    (s : PilotV2LedgerState) (aid oppHash : Nat) (b1 b2 : PilotBook) (s1 s2 cost : Nat)
+    (hchg : (pilotV2LedgerStep s (.reserveAttempt aid oppHash b1 b2 s1 s2 cost)).attempts ≠ s.attempts) :
+    s.liveArmed = true ∧ s.halted = false ∧ s.overfillIncident = false ∧
+    s.unresolvedCrash = false ∧ s.activeAid = none ∧
+    v2AllProvenTerminal s.attempts = true ∧ v2HasOppHash s.attempts oppHash = false ∧
+    b1 ≠ .synottip ∧ b1 ≠ b2 ∧
+    100 ≤ s1 ∧ s1 ≤ 2400 ∧ 100 ≤ s2 ∧ s2 ≤ 2400 ∧ s1 + s2 + cost ≤ 2500 ∧
+    v2BookTickets s.attempts b1 < min 3 (s.policyDailyCap b1) ∧
+    v2BookTickets s.attempts b2 < min 3 (s.policyDailyCap b2) := by
+  unfold pilotV2LedgerStep at hchg
+  dsimp only at hchg
+  split at hchg
+  · rename_i hg
+    simp only [Bool.and_eq_true, Bool.not_eq_true', bne_iff_ne, decide_eq_true_eq,
+      Option.isNone_iff_eq_none] at hg
+    have ⟨⟨⟨⟨⟨⟨⟨⟨⟨hlive, hhalt⟩, hov⟩, hcr⟩, hact⟩, hterm⟩, hdup⟩, hdiff⟩, hsyn⟩,
+      hs1lo, hs1hi, hs2lo, hs2hi, htot, hc1, hc2, _⟩ := hg
+    exact ⟨hlive, hhalt, hov, hcr, hact, hterm, hdup, hsyn, hdiff,
+      hs1lo, hs1hi, hs2lo, hs2hi, htot, hc1, hc2⟩
+  · exact absurd rfl hchg
+
+theorem pilotV2_finish_unproven_latches_halt_and_blocks_next
+    (s : PilotV2LedgerState) (aid : Nat) (st : V2AttemptStatus) (a : V2Attempt)
+    (hact : s.activeAid = some aid) (hne : st ≠ .inProgress)
+    (hfind : v2FindAttempt s.attempts aid = some a)
+    (hunproven : v2AttemptProvenTerminal { a with status := st } = false)
+    (aid2 oppHash2 : Nat) (b1 b2 : PilotBook) (s1 s2 cost2 : Nat) :
+    let s' := pilotV2LedgerStep s (.finishAttempt aid st)
+    s'.halted = true ∧ s'.liveArmed = false ∧
+    pilotV2LedgerStep s' (.reserveAttempt aid2 oppHash2 b1 b2 s1 s2 cost2) = s' := by
+  have hs' :
+      pilotV2LedgerStep s (.finishAttempt aid st) =
+      { s with
+        activeAid := none
+        attempts := v2UpdateAttempt s.attempts aid (fun x => { x with status := st })
+        halted := true
+        liveArmed := false } := by
+    simp [pilotV2LedgerStep, hact, hne, hfind, hunproven]
+  dsimp only
+  rw [hs']
+  refine ⟨rfl, rfl, ?_⟩
+  simp [pilotV2LedgerStep]
+
+theorem pilotV2_failed_disarms_live
+    (s : PilotV2LedgerState) (aid : Nat) (a : V2Attempt)
+    (hact : s.activeAid = some aid)
+    (hfind : v2FindAttempt s.attempts aid = some a)
+    (aid2 oppHash2 : Nat) (b1 b2 : PilotBook) (s1 s2 cost2 : Nat) :
+    let s' := pilotV2LedgerStep s (.finishAttempt aid .failed)
+    s'.liveArmed = false ∧
+    pilotV2LedgerStep s' (.reserveAttempt aid2 oppHash2 b1 b2 s1 s2 cost2) = s' := by
+  have hs' :
+      pilotV2LedgerStep s (.finishAttempt aid .failed) =
+      { s with
+        activeAid := none
+        attempts := v2UpdateAttempt s.attempts aid (fun x => { x with status := .failed })
+        halted := s.halted || !v2AttemptProvenTerminal { a with status := .failed }
+        liveArmed := false } := by
+    simp [pilotV2LedgerStep, hact, hfind]
+  dsimp only
+  rw [hs']
+  refine ⟨rfl, ?_⟩
+  simp [pilotV2LedgerStep]
+
+private theorem pilotV2LedgerStep_policyDailyCap_eq (s : PilotV2LedgerState) (op : PilotV2LedgerOp) :
+    (pilotV2LedgerStep s op).policyDailyCap = s.policyDailyCap := by
+  cases op with
+  | armLive =>
+    unfold pilotV2LedgerStep; dsimp only; split <;> rfl
+  | reserveAttempt aid oppHash b1 b2 s1 s2 cost =>
+    unfold pilotV2LedgerStep; dsimp only; split <;> rfl
+  | claimLeg1 aid =>
+    unfold pilotV2LedgerStep; dsimp only; split
+    · cases v2FindAttempt s.attempts aid with
+      | none => rfl
+      | some a => dsimp only; split <;> rfl
+    · rfl
+  | resolveLeg1 aid outcome =>
+    unfold pilotV2LedgerStep; dsimp only
+    cases v2FindAttempt s.attempts aid with
+    | none => rfl
+    | some a => dsimp only; split <;> rfl
+  | claimLeg2 aid =>
+    unfold pilotV2LedgerStep; dsimp only; split
+    · cases v2FindAttempt s.attempts aid with
+      | none => rfl
+      | some a => dsimp only; split <;> rfl
+    · rfl
+  | resolveLeg2 aid outcome =>
+    unfold pilotV2LedgerStep; dsimp only
+    cases v2FindAttempt s.attempts aid with
+    | none => rfl
+    | some a => dsimp only; split <;> rfl
+  | creditStornoRefund aid =>
+    unfold pilotV2LedgerStep; dsimp only
+    cases v2FindAttempt s.attempts aid <;> rfl
+  | finishAttempt aid st =>
+    unfold pilotV2LedgerStep; dsimp only; split
+    · cases v2FindAttempt s.attempts aid <;> rfl
+    · rfl
+  | recordOverfill => rfl
+  | crashDuringAttempt => rfl
+  | resolveCrash aid =>
+    unfold pilotV2LedgerStep; dsimp only
+    cases v2FindAttempt s.attempts aid <;> rfl
+  | acknowledgeHalt =>
+    unfold pilotV2LedgerStep; dsimp only; split <;> rfl
+
+private theorem pilotV2LedgerStep_preserves_daily_cap
+    (s : PilotV2LedgerState) (op : PilotV2LedgerOp)
+    (hinv : ∀ b : PilotBook, v2BookTickets s.attempts b ≤ min 3 (s.policyDailyCap b)) :
+    ∀ b : PilotBook,
+      v2BookTickets (pilotV2LedgerStep s op).attempts b ≤
+      min 3 ((pilotV2LedgerStep s op).policyDailyCap b) := by
+  intro b
+  rw [pilotV2LedgerStep_policyDailyCap_eq]
+  cases op with
+  | armLive =>
+    unfold pilotV2LedgerStep; dsimp only; split <;> exact hinv b
+  | reserveAttempt aid oppHash b1 b2 s1 s2 cost =>
+    unfold pilotV2LedgerStep; dsimp only
+    split
+    · simp only [v2BookTickets, v2IntentCountsDaily, ite_self, Nat.zero_add]
+      exact hinv b
+    · exact hinv b
+  | claimLeg1 aid =>
+    unfold pilotV2LedgerStep; dsimp only
+    split
+    · cases hf : v2FindAttempt s.attempts aid with
+      | none => exact hinv b
+      | some a =>
+        simp only [hf]
+        split
+        · rename_i hg
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hg
+          exact v2BookTickets_update_leg1_pending s.attempts aid a b
+            (min 3 (s.policyDailyCap b)) hf (beq_iff_eq.mp hg.1)
+            (fun h1b => by rw [← h1b]; exact hg.2) (hinv b)
+        · exact hinv b
+    · exact hinv b
+  | resolveLeg1 aid outcome =>
+    unfold pilotV2LedgerStep; dsimp only
+    cases hf : v2FindAttempt s.attempts aid with
+    | none => exact hinv b
+    | some a =>
+      simp only [hf]
+      split
+      · rename_i hpend
+        have hpeq : a.leg1Intent = .pending := beq_iff_eq.mp hpend
+        have hupd : ∀ (ls : List V2Attempt),
+            v2FindAttempt ls aid = some a →
+            v2BookTickets (v2UpdateAttempt ls aid (fun x => { x with leg1Intent := outcome })) b ≤
+              v2BookTickets ls b := by
+          intro ls
+          induction ls with
+          | nil => intro h0; simp [v2FindAttempt] at h0
+          | cons x rest ih =>
+            intro hfl
+            simp only [v2UpdateAttempt]
+            by_cases hx : x.aid = aid
+            · simp only [v2FindAttempt, if_pos hx, Option.some.injEq] at hfl
+              subst hfl
+              simp only [if_pos hx, v2BookTickets, hpeq]
+              cases outcome <;> by_cases hb1 : x.book1 = b <;> by_cases hb2 : x.book2 = b <;>
+                simp [hb1, hb2, v2IntentCountsDaily] <;> omega
+            · simp only [v2FindAttempt, if_neg hx] at hfl
+              simp only [if_neg hx, v2BookTickets]
+              have := ih hfl
+              omega
+        exact Nat.le_trans (hupd s.attempts hf) (hinv b)
+      · exact hinv b
+  | claimLeg2 aid =>
+    unfold pilotV2LedgerStep; dsimp only
+    split
+    · cases hf : v2FindAttempt s.attempts aid with
+      | none => exact hinv b
+      | some a =>
+        simp only [hf]
+        split
+        · rename_i hg
+          simp only [Bool.and_eq_true, decide_eq_true_eq] at hg
+          exact v2BookTickets_update_leg2_pending s.attempts aid a b
+            (min 3 (s.policyDailyCap b)) hf (beq_iff_eq.mp hg.1.2)
+            (fun h2b => by rw [← h2b]; exact hg.2) (hinv b)
+        · exact hinv b
+    · exact hinv b
+  | resolveLeg2 aid outcome =>
+    unfold pilotV2LedgerStep; dsimp only
+    cases hf : v2FindAttempt s.attempts aid with
+    | none => exact hinv b
+    | some a =>
+      simp only [hf]
+      split
+      · rename_i hpend
+        have hpeq : a.leg2Intent = .pending := beq_iff_eq.mp hpend
+        have hupd : ∀ (ls : List V2Attempt),
+            v2FindAttempt ls aid = some a →
+            v2BookTickets (v2UpdateAttempt ls aid (fun x => { x with leg2Intent := outcome })) b ≤
+              v2BookTickets ls b := by
+          intro ls
+          induction ls with
+          | nil => intro h0; simp [v2FindAttempt] at h0
+          | cons x rest ih =>
+            intro hfl
+            simp only [v2UpdateAttempt]
+            by_cases hx : x.aid = aid
+            · simp only [v2FindAttempt, if_pos hx, Option.some.injEq] at hfl
+              subst hfl
+              simp only [if_pos hx, v2BookTickets, hpeq]
+              cases outcome <;> by_cases hb1 : x.book1 = b <;> by_cases hb2 : x.book2 = b <;>
+                simp [hb1, hb2, v2IntentCountsDaily] <;> omega
+            · simp only [v2FindAttempt, if_neg hx] at hfl
+              simp only [if_neg hx, v2BookTickets]
+              have := ih hfl
+              omega
+        exact Nat.le_trans (hupd s.attempts hf) (hinv b)
+      · exact hinv b
+  | creditStornoRefund aid =>
+    unfold pilotV2LedgerStep; dsimp only
+    cases v2FindAttempt s.attempts aid with
+    | none => exact hinv b
+    | some _ =>
+      exact Nat.le_trans (v2BookTickets_update_le_self s.attempts aid
+        (fun x => { x with stornoRefundCredited := true }) b
+        (fun _ => ⟨rfl, rfl⟩) (fun _ _ => ⟨Nat.le_refl _, Nat.le_refl _⟩)) (hinv b)
+  | finishAttempt aid st =>
+    unfold pilotV2LedgerStep; dsimp only
+    split
+    · cases v2FindAttempt s.attempts aid with
+      | none => exact hinv b
+      | some _ =>
+        exact Nat.le_trans (v2BookTickets_update_le_self s.attempts aid
+          (fun x => { x with status := st }) b
+          (fun _ => ⟨rfl, rfl⟩) (fun _ _ => ⟨Nat.le_refl _, Nat.le_refl _⟩)) (hinv b)
+    · exact hinv b
+  | recordOverfill => exact hinv b
+  | crashDuringAttempt => exact hinv b
+  | resolveCrash aid =>
+    unfold pilotV2LedgerStep; dsimp only
+    cases v2FindAttempt s.attempts aid with
+    | none => exact hinv b
+    | some _ =>
+      exact Nat.le_trans (v2BookTickets_update_le_self s.attempts aid
+        (fun x => { x with crashResolved := true }) b
+        (fun _ => ⟨rfl, rfl⟩) (fun _ _ => ⟨Nat.le_refl _, Nat.le_refl _⟩)) (hinv b)
+  | acknowledgeHalt =>
+    unfold pilotV2LedgerStep; dsimp only; split <;> exact hinv b
+
+theorem pilotV2_daily_tickets_per_book_le_three
+    (cap : PilotBook → Nat) (lossCap : Nat) (ops : List PilotV2LedgerOp) (b : PilotBook) :
+    let sf := runPilotV2LedgerOps (PilotV2LedgerState.init cap lossCap) ops
+    v2BookTickets sf.attempts b ≤ min 3 (cap b) ∧
+    v2BookTickets sf.attempts b ≤ 3 := by
+  have hall : ∀ (ops' : List PilotV2LedgerOp) (s : PilotV2LedgerState),
+      (∀ x : PilotBook, v2BookTickets s.attempts x ≤ min 3 (s.policyDailyCap x)) →
+      ∀ x : PilotBook,
+        v2BookTickets (runPilotV2LedgerOps s ops').attempts x ≤
+        min 3 ((runPilotV2LedgerOps s ops').policyDailyCap x) := by
+    intro ops'
+    induction ops' with
+    | nil => intro s hs; exact hs
+    | cons op rest ih =>
+      intro s hs
+      exact ih (pilotV2LedgerStep s op) (pilotV2LedgerStep_preserves_daily_cap s op hs)
+  have hpol : ∀ (ops' : List PilotV2LedgerOp) (s : PilotV2LedgerState),
+      (runPilotV2LedgerOps s ops').policyDailyCap = s.policyDailyCap := by
+    intro ops'
+    induction ops' with
+    | nil => intro _; rfl
+    | cons op rest ih =>
+      intro s
+      simp only [runPilotV2LedgerOps]
+      rw [ih (pilotV2LedgerStep s op), pilotV2LedgerStep_policyDailyCap_eq]
+  have hbound := hall ops (PilotV2LedgerState.init cap lossCap) (fun _ => Nat.zero_le _) b
+  rw [hpol] at hbound
+  dsimp only [PilotV2LedgerState.init] at hbound ⊢
+  exact ⟨hbound, by omega⟩
+
+theorem pilotV2_ambiguous_overfill_or_crash_blocks_reservations
+    (s : PilotV2LedgerState) (aid aid2 oppHash2 : Nat) (b1 b2 : PilotBook) (s1 s2 cost2 : Nat) :
+    ((pilotV2LedgerStep s .recordOverfill).halted = true ∧
+      pilotV2LedgerStep (pilotV2LedgerStep s .recordOverfill)
+        (.reserveAttempt aid2 oppHash2 b1 b2 s1 s2 cost2) =
+      pilotV2LedgerStep s .recordOverfill) ∧
+    ((pilotV2LedgerStep s .crashDuringAttempt).halted = true ∧
+      pilotV2LedgerStep (pilotV2LedgerStep s .crashDuringAttempt)
+        (.reserveAttempt aid2 oppHash2 b1 b2 s1 s2 cost2) =
+      pilotV2LedgerStep s .crashDuringAttempt) ∧
+    ((pilotV2LedgerStep s .acknowledgeHalt).liveArmed = false) ∧
+    ((s.overfillIncident = true ∨ s.unresolvedCrash = true ∨ v2AllProvenTerminal s.attempts = false) →
+      (pilotV2LedgerStep s .acknowledgeHalt).halted = s.halted) ∧
+    (∀ a, v2FindAttempt s.attempts aid = some a → a.leg1Intent = .pending →
+      (pilotV2LedgerStep s (.resolveLeg1 aid .ambiguousSubmit)).halted = true) ∧
+    (∀ a, v2FindAttempt s.attempts aid = some a → a.leg2Intent = .pending →
+      (pilotV2LedgerStep s (.resolveLeg2 aid .ambiguousSubmit)).halted = true) := by
+  refine ⟨⟨rfl, by simp [pilotV2LedgerStep]⟩,
+          ⟨rfl, by simp [pilotV2LedgerStep]⟩,
+          ?_, ?_, ?_, ?_⟩
+  · unfold pilotV2LedgerStep; dsimp only; split <;> rfl
+  · intro hbad
+    cases hbad with
+    | inl ho => simp [pilotV2LedgerStep, ho]
+    | inr hrest =>
+      cases hrest with
+      | inl hc => simp [pilotV2LedgerStep, hc]
+      | inr ht => simp [pilotV2LedgerStep, ht]
+  · intro a hfind hpend
+    simp [pilotV2LedgerStep, hfind, hpend]
+  · intro a hfind hpend
+    simp [pilotV2LedgerStep, hfind, hpend]
+
+theorem pilotV2_repeatable_proven_ends_witness :
+    let cap : PilotBook → Nat := fun _ => 10
+    let s0 := PilotV2LedgerState.init cap 100000
+    let sRep := runPilotV2LedgerOps s0 [
+      .armLive,
+      .reserveAttempt 1 101 .fortuna .nike 1200 1300 0,
+      .claimLeg1 1, .resolveLeg1 1 (.accepted 1200),
+      .claimLeg2 1, .resolveLeg2 1 (.accepted 1300),
+      .finishAttempt 1 .hedged,
+      .reserveAttempt 2 102 .fortuna .nike 1000 1000 0,
+      .claimLeg1 2, .resolveLeg1 2 (.accepted 1000),
+      .creditStornoRefund 2,
+      .finishAttempt 2 .stornoConfirmed,
+      .reserveAttempt 3 103 .fortuna .nike 500 500 0,
+      .claimLeg1 3, .resolveLeg1 3 .rejected,
+      .finishAttempt 3 .aborted,
+      .reserveAttempt 4 104 .fortuna .nike 100 100 0
+    ]
+    let sNoCredit := runPilotV2LedgerOps s0 [
+      .armLive,
+      .reserveAttempt 1 201 .fortuna .nike 100 100 0,
+      .claimLeg1 1, .resolveLeg1 1 (.accepted 100),
+      .finishAttempt 1 .stornoConfirmed,
+      .reserveAttempt 2 202 .fortuna .nike 100 100 0
+    ]
+    let sThree := runPilotV2LedgerOps s0 [
+      .armLive,
+      .reserveAttempt 1 301 .fortuna .nike 100 100 0,
+      .claimLeg1 1, .resolveLeg1 1 (.accepted 100),
+      .claimLeg2 1, .resolveLeg2 1 (.accepted 100),
+      .finishAttempt 1 .hedged,
+      .reserveAttempt 2 302 .fortuna .nike 100 100 0,
+      .claimLeg1 2, .resolveLeg1 2 (.accepted 100),
+      .claimLeg2 2, .resolveLeg2 2 (.accepted 100),
+      .finishAttempt 2 .hedged,
+      .reserveAttempt 3 303 .fortuna .nike 100 100 0,
+      .claimLeg1 3, .resolveLeg1 3 (.accepted 100),
+      .claimLeg2 3, .resolveLeg2 3 (.accepted 100),
+      .finishAttempt 3 .hedged,
+      .reserveAttempt 4 304 .fortuna .tipos 100 100 0,
+      .reserveAttempt 5 305 .tipos .tipsport 100 100 0
+    ]
+    sRep.liveArmed = true ∧ sRep.halted = false ∧ sRep.attempts.length = 4 ∧
+    v2BookTickets sRep.attempts .fortuna = 2 ∧
+    sNoCredit.halted = true ∧ sNoCredit.attempts.length = 1 ∧
+    v2BookTickets sThree.attempts .fortuna = 3 ∧
+    sThree.activeAid = some 5 ∧ sThree.attempts.length = 4 := by
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 end Surebet.LedgerInvariants
 
 /-! ## Axiom Verification (`#print axioms` for every theorem) -/
@@ -3869,3 +4616,9 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.pilotLedger_crash_ack_blocks_claims_with_exposure
 #print axioms Surebet.LedgerInvariants.pilotLedger_acknowledge_crash_generation_zero_exposure
 #print axioms Surebet.LedgerInvariants.pilotLedger_crash_reconcile_ack_blocks_parallel_leg1_regression
+#print axioms Surebet.LedgerInvariants.pilotV2_next_attempt_requires_proven_terminal_end
+#print axioms Surebet.LedgerInvariants.pilotV2_finish_unproven_latches_halt_and_blocks_next
+#print axioms Surebet.LedgerInvariants.pilotV2_failed_disarms_live
+#print axioms Surebet.LedgerInvariants.pilotV2_daily_tickets_per_book_le_three
+#print axioms Surebet.LedgerInvariants.pilotV2_ambiguous_overfill_or_crash_blocks_reservations
+#print axioms Surebet.LedgerInvariants.pilotV2_repeatable_proven_ends_witness
