@@ -2223,7 +2223,8 @@ class PilotLedgerBridge:
         fill = PilotLegFill(aid, proof["bookmaker"], proof["ticket_id"], amount, proof["accepted_odds"],
             int(proof["accepted_at"] * 1_000_000), int(submitted_at * 1_000_000),
             sport=event["pilot_plan"]["sport"], home=event.get("home") or "Home", away=event.get("away") or "Away",
-            canonical_market=event["pilot_plan"]["market_id"], outcome=proof["outcome"], fixture=proof["fixture"],
+            canonical_market=event["pilot_plan"]["market_id"],
+            outcome=event["pilot_plan"]["legs"][0 if phase == "LEG1" else 1]["outcome"], fixture=proof["fixture"],
             market_id=proof["market_id"], selection_id=proof["selection_id"])
         if phase == "LEG1":
             self.record_leg1_overfill(fill)

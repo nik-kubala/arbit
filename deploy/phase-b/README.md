@@ -228,7 +228,8 @@ schémou bez overenia kompatibility. Pri otvorenej expozícii zastav návrat a z
   overí UID klienta a číta pôvodnú DB Inspectora iba na čítanie. Inspector pri produkčnom
   `--history-dir` aj čítač používajú `pilot_authority.STORE` v `inspector/pilot/`.
   Ak je iná cesta v nastavení alebo druhá DB či jej sidecary v `inspector/history/pilot/`,
-  zastav nasadenie a over pôvod oboch stavov. Nič nepresúvaj. Broker overí UID poslucháča,
+  zastav nasadenie a over pôvod oboch stavov. Nič nepresúvaj. Pri rozpore Inspector
+  zaznamená chybu a pokračuje bez API a dispečera pilota. Broker overí UID poslucháča,
   zhodu pokusu, plán, náklady a čas. Chyba čítača uzavrie podanie. Nezdieľaj adresár DB.
 - Náklady: `/etc/surebet-phase-b/kill-switch/pilot-costs.json` vo vlastníctve roota,
   čitateľné brokerom, bez symlinkov. `pilot_cost_table/v2.entries` obsahuje po jednom

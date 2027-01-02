@@ -1046,10 +1046,11 @@ class UnixSocketBookmakerAdapter:
                 raise PilotUnavailableError("approval_invalid", "Chýba platný plán.")
             leg = plan["legs"][0 if request.leg_role == LegRole.LEG1 else 1]
             if (request.armed_token is not None or request.stake_cents != leg["stake_cents"]
+                    or request.outcome != leg["native_role" if pilot_settlement.is_v2(plan) else "outcome"]
                     or any(type(v) is not str or not v or v != v.strip() or not v.isprintable()
                            for v in (request.command_id, request.intent_id))
                     or any(getattr(request, k) != leg[k] for k in (
-                        "bookmaker", "fixture", "market_id", "selection_id", "outcome"))):
+                         "bookmaker", "fixture", "market_id", "selection_id"))):
                 raise PilotUnavailableError("approval_mismatch", "Výber je mimo plánu.")
             deadline = getattr(self, "press_deadline", None)
             if (type(deadline) is not PressDeadline or deadline.leg != (1 if request.leg_role == LegRole.LEG1 else 2)

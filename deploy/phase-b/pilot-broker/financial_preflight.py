@@ -366,14 +366,15 @@ class BrokerPreflight:
                 raise PreflightDenied("approval_mismatch")
 
     @classmethod
-    def _check_submit(cls, legs, i, prepared, submit, cached):
+    def _check_submit(cls, legs, i, prepared, submit, cached, *, native=False):
         leg, other = legs[i], legs[1-i]
         if (set(submit) != {"intent_id", "command_id", "leg", "stake_eur", "expected_odds",
                             "press_deadline", "fixture", "market_id", "selection_id", "outcome"}
                 or not _identifier(submit["intent_id"]) or not _identifier(submit["command_id"])
                 or submit.get("leg") != f"LEG{i+1}" or type(submit.get("stake_eur")) is not int
                 or submit["stake_eur"] != prepared.stake_eur
-                or any(submit.get(k) != leg[k] for k in ("fixture", "market_id", "selection_id", "outcome"))
+                or submit.get("outcome") != leg["native_role" if native else "outcome"]
+                or any(submit.get(k) != leg[k] for k in ("fixture", "market_id", "selection_id"))
                 or cached.get(leg["bookmaker"]) is not prepared):
             raise PreflightDenied("approval_mismatch")
         cls._check_prepared(other, cached.get(other["bookmaker"]))
@@ -642,7 +643,7 @@ class PilotPreflight:
                         # The first ticket must be known before its hedge may be pressed.
                         if (i == 1) != (self._first_odds is not None):
                             raise PreflightDenied("approval_mismatch")
-                        BrokerPreflight._check_submit(legs, i, prepared, submit, cached)
+                        BrokerPreflight._check_submit(legs, i, prepared, submit, cached, native=True)
                     self._check_prices(grant, books, book, prepared, cached or {})
                 self._expires = min(self._expires, started + (grant.expires_at - now))
                 self.approval_expires_at = min(self.approval_expires_at, grant.expires_at)

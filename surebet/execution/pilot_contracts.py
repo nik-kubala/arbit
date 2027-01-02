@@ -1409,7 +1409,7 @@ class PilotSubmitResult:
                        missing_receipt_bookmaker=self.missing_receipt_bookmaker or (
                            raw is not None and not _first_attr(raw, "bookmaker")))
 
-    def audit_identity(self, expected: PilotLegInput) -> dict[str, Any]:
+    def audit_identity(self, expected: PilotLegInput | PilotSubmitRequest) -> dict[str, Any]:
         """Correlate a possible exposure without copying arbitrary receipt text to the audit."""
         def fingerprint(value: Any) -> str | None:
             if type(value) is not str or not value.strip():

@@ -25,6 +25,8 @@
 - `pilot_plan/v2`: dve rôzne kancelárie, zhodný šport a trh, úplné pokrytie, natívne výbery,
   presné ceny ako `str(Fraction)` a celé eurá. Identita ≥60 %, rozdiel štartov ≤900 s.
   Každá noha nesie `native_orientation` (`same` alebo `swapped`) voči spoločnému zápasu.
+  `outcome` v pláne a BetTrackeri je kanonický. V požiadavke na podanie aj v dokladoch
+  kancelárie sa `outcome` musí rovnať `native_role` plánu, aj pri čítaní histórie a obnove.
   Pri otočení prelož natívnu rolu aj kľúč trhu vrátane znamienka handicapu. `crossot_` kryje
   hokejového víťaza vrátane predĺženia opačným dvojtipom v riadnom čase. Dôkaz pravidiel
   musí sedieť s pôvodnými nohami ešte pred ich zoradením podľa storna.
@@ -48,9 +50,9 @@
   detail tiketu. Klient overí oba doklady; pri neistote HALT bez opakovania. Po prijatí
   prvej nohy znovu over druhú. Broker až do stisku vyžaduje presný kurz každej nepodanej
   nohy. Pri zmene kurzu druhej nohy pred zámerom podania prejdi na storno prvej.
-  Ak vstup Inspectora nemá termín storna, PLAN obmedzí prvú nohu od času povolenia
-  overeným oknom kancelárie a štartom zápasu. Príprava aj potvrdenie musia nezávisle
-  doložiť vlastné termíny, vždy platí najskorší. Rezerva na storno je 5 s.
+  Ak vstup Inspectora nemá termín storna, odhad od času povolenia obmedzí iba stisky.
+  Pri storne platí najskorší doložený termín zo vstupu, prípravy, potvrdenia,
+  okna od prijatia a začiatku zápasu. Rezerva na storno je 5 s.
   Automatický Guard STOP uzavrie príjem; výnimku na dokončenie
   má len už prijatý pokus v2, so všetkými skoršími lehotami. Po zániku pôvodného guardu
   smie Inspector pred prvou nohou zniesť výpadok dávok alebo `producer_bye` len pri nezmenenom

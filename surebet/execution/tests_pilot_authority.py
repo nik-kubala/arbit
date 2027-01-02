@@ -55,6 +55,18 @@ class Authority(Lab):
             shadow.touch()
             with self.assertRaises(ValueError):
                 inspector._pilot_state_path(args)
+            import logging
+            from unittest.mock import Mock
+            args.bettracker_auth_file = str(self.root / "auth")
+            routes = Mock()
+            logger = logging.getLogger("test.pilot.authority")
+            with self.assertLogs(logger, level="ERROR") as warnings:
+                ctx = inspector._setup_pilot(args, routes, "http://localhost", "127.0.0.1", logger, True)
+            self.assertIsNone(ctx)
+            self.assertFalse(routes.mock_calls)
+            self.assertFalse(store.exists())
+            self.assertTrue(shadow.exists())
+            self.assertNotIn(str(self.root), "".join(warnings.output))
             args.history_dir = str(self.root / "other")
             self.assertEqual(inspector._pilot_state_path(args), self.root / "other/pilot/pilot_state.sqlite3")
 

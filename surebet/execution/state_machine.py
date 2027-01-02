@@ -874,6 +874,17 @@ class ExecutionStateMachine:
     def leg2(self) -> LegQuote:
         return self.ordered_legs[1]
 
+    def _receipt_leg(self, number: int) -> LegQuote:
+        """Provider proofs use the bookmaker's side. Policy and exposure use the canonical side."""
+        quotes = self.ordered_legs
+        planned = quotes[number - 1]
+        plan = (self.snapshot.get("event") or {}).get("pilot_plan")
+        if not pilot_settlement.is_v2(plan):
+            return planned
+        if pilot_settlement.risks(plan, quotes=quotes):
+            raise ExecutionError("Invalid receipt selection plan")
+        return replace(planned, outcome=plan["legs"][number - 1]["native_role"])
+
     @property
     def is_terminal(self) -> bool:
         return self.state in TERMINAL_STATES
@@ -1417,7 +1428,7 @@ class ExecutionStateMachine:
             row = proof_receipt(wire)
         except ValueError:
             raise ExecutionError("Invalid submit proof") from None
-        planned = self.ordered_legs[leg - 1]
+        planned = self._receipt_leg(leg)
         submitted = self.runtime.get(f"leg{leg}_submitted_at")
         # A late idempotent ACK is checked at the original commit time. The
         # journal still compares the entire command digest before replay.
@@ -1954,7 +1965,7 @@ class ExecutionStateMachine:
         self._history_evidence(1, proof, now_ts, outcome, ticket_id, accepted_cents, accepted_odds, accepted_at)
 
         if outcome == "rejected":
-            _require_submission_proof(proof, self.leg1, f"{self.execution_id}:LEG1",
+            _require_submission_proof(proof, self._receipt_leg(1), f"{self.execution_id}:LEG1",
                                       self.runtime.get("leg1_submitted_at"), now_ts, rejected=True,
                                       ticket_id=ticket_id, accepted_at=accepted_at, accepted_cents=accepted_cents,
                                       accepted_odds=accepted_odds)
@@ -1991,7 +2002,7 @@ class ExecutionStateMachine:
             raise ExecutionError("Provider evidence does not establish this Leg 1 acceptance")
         if isinstance(proof, Leg1ReceiptProof) and (
                 proof.intent_id != f"{self.execution_id}:LEG1" or proof.accepted_at != accepted_at
-                or not _same_selection(self.leg1, proof)):
+                or not _same_selection(self._receipt_leg(1), proof)):
             raise ExecutionError("Leg 1 receipt does not match the fill")
         sub_at = self.runtime.get("leg1_submitted_at")
         if sub_at is not None and float(accepted_at) < float(sub_at):
@@ -2758,7 +2769,7 @@ class ExecutionStateMachine:
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 2")
         self._history_evidence(2, proof, now_ts, outcome, ticket_id, accepted_cents, accepted_odds, accepted_at)
 
-        _require_submission_proof(proof, self.leg2, f"{self.execution_id}:LEG2",
+        _require_submission_proof(proof, self._receipt_leg(2), f"{self.execution_id}:LEG2",
                                   self.runtime.get("leg2_submitted_at"), now_ts, rejected=outcome == "rejected",
                                   ticket_id=ticket_id, accepted_at=accepted_at, accepted_cents=accepted_cents,
                                   accepted_odds=accepted_odds)

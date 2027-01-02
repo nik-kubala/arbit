@@ -66,7 +66,8 @@ def plan():
     return dict(schema="pilot_plan/v2", sport="soccer", market_id=MARKET, settlement_proof=None,
                 identity_score=60, identity_valid_until=300, legs=[
                     dict(bookmaker=book, fixture=f"fix-{i}", market_id=f"mkt-{i}", selection_id=f"sel-{i}",
-                         outcome=side, stake_cents=stake, price=price, event_start_at=1000)
+                         outcome=side, native_role=side, native_orientation="same",
+                         stake_cents=stake, price=price, event_start_at=1000)
                     for i, (book, side, stake, price) in enumerate(
                         zip(PAIR, ("over", "under"), (1200, 1100), ("21/10", "11/5")), 1)])
 
@@ -524,7 +525,8 @@ class PilotV2(unittest.TestCase):
             press_deadline=asdict(submit_trace.PressDeadline(
                 index + 1, 125. if index else None, 120. + late if index else None,
                 120. + late if index else 145. + late, 110.)),
-            **{k: leg[k] for k in ("fixture", "market_id", "selection_id", "outcome")})
+            outcome=leg["outcome" if fault == "canonical_instead_of_native" else "native_role"],
+            **{k: leg[k] for k in ("fixture", "market_id", "selection_id")})
         req = dict(op="submit_leg", bookmaker=book, attempt_id=A, dry_run=False, request=request,
                    _proof=lambda: True, pilot_plan=deepcopy(self.plan))
         with patch.object(broker, "receipt_window_seconds", return_value=60):
@@ -543,6 +545,20 @@ class PilotV2(unittest.TestCase):
                 self.assertEqual((armed.allowed_bookmakers, armed.max_stake_eur), ((book,), (12, 11)[index]))
                 self.assertEqual(armed.expires_at, (145., 120.)[index])
                 self.assertEqual(set(self.claims), {(f"LEG{index + 1}", f"pilot-{A}:LEG{index + 1}")})
+
+    def test_submit_with_canonical_instead_of_native_side_never_reaches_press(self):
+        for i in (0, 1):
+            with self.subTest(leg=i + 1):
+                self.plan = plan()
+                self.plan["market_id"] = "h2h"
+                for j, leg in enumerate(self.plan["legs"]):
+                    leg.update(outcome="away" if i == j else "home", native_role="home",
+                               native_orientation="swapped" if i == j else "same")
+                self.request["pilot_plan"] = deepcopy(self.plan)
+                self.grant_row = evidence(market_id="h2h")
+                self.write_costs(self.grant_row)
+                self.assertEqual(self.press(i, "canonical_instead_of_native")[0], [])
+                self.assertEqual(self.press(i)[0], [PAIR[i]])
 
     def test_each_late_change_vetoes_the_press(self):
         for index in (0, 1):

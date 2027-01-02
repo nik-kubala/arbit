@@ -3380,7 +3380,9 @@ class PilotEngine:
         leg1_outcome_label: str | None = None
         leg2_outcome_label: str | None = None
         leg1_storno_activated: bool | None = None
-        leg1_ticket_deadline_at: float | None = planned_storno_at
+        # A local estimate limits new presses only. Carry real protection
+        # through preparation, the provider receipt and cancellation.
+        leg1_ticket_deadline_at: float | None = leg1_in.ticket_storno_deadline_at
         guaranteed_net_cents: int | None = gate.worst_net_cents
         storno_triggered = False
         storno_confirmed = False
@@ -3818,7 +3820,7 @@ class PilotEngine:
                 is_live=False,
                 storno_verified=leg1_in.storno_verified if dry_only_pair else True,
                 storno_activated=leg1_in.storno_activated,
-                ticket_storno_deadline_at=planned_storno_at,
+                ticket_storno_deadline_at=leg1_in.ticket_storno_deadline_at,
             )
             q2 = LegQuote(
                 bookmaker=book2,
@@ -5080,7 +5082,7 @@ class PilotEngine:
                 match_name=match_name,
                 market=opportunity.market,
                 selection=leg1_in.selection_name or leg1_in.outcome,
-                outcome=leg1_in.outcome,
+                outcome=leg1_in.native_role if pilot_v2 else leg1_in.outcome,
                 fixture=leg1_in.fixture,
                 market_id=leg1_in.market_id,
                 selection_id=leg1_in.selection_id,
@@ -5090,7 +5092,7 @@ class PilotEngine:
             evidence1 = dict(provider_proof=sub1.provider_proof, pressed_at=sub1.pressed_at,
                              press_deadline=first_deadline) if press_clock else {}
             if sub1.status == PilotSubmitStatus.UNCERTAIN:
-                leg_details[0]["submit_identity"] = sub1.audit_identity(leg1_in)
+                leg_details[0]["submit_identity"] = sub1.audit_identity(request1)
             leg_details[0].update(timeline=sub1.metadata.get('timeline', []), submit=sub1.status.value,
                                   pressed_at=sub1.pressed_at, accepted_at=sub1.accepted_at)
             observed_s1 = sub1.accepted_cents
@@ -5912,7 +5914,7 @@ class PilotEngine:
                                         match_name=match_name,
                                         market=opportunity.market,
                                         selection=leg2_in.selection_name or leg2_in.outcome,
-                                        outcome=leg2_in.outcome,
+                                        outcome=leg2_in.native_role if pilot_v2 else leg2_in.outcome,
                                         fixture=leg2_in.fixture,
                                         market_id=leg2_in.market_id,
                                         selection_id=leg2_in.selection_id,
@@ -5922,7 +5924,7 @@ class PilotEngine:
                                     evidence2 = dict(provider_proof=sub2.provider_proof, pressed_at=sub2.pressed_at,
                                                      press_deadline=second_deadline) if press_clock else {}
                                     if sub2.status == PilotSubmitStatus.UNCERTAIN:
-                                        leg_details[1]["submit_identity"] = sub2.audit_identity(leg2_in)
+                                        leg_details[1]["submit_identity"] = sub2.audit_identity(request2)
                                     leg_details[1].update(timeline=sub2.metadata.get('timeline', []), submit=sub2.status.value,
                                                           pressed_at=sub2.pressed_at, accepted_at=sub2.accepted_at)
                                     observed_s2 = sub2.accepted_cents

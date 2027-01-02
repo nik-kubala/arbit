@@ -212,7 +212,13 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
     if not bettracker_enabled or bt_auth is None or not operator_origin or not _loopback_host(host):
         return None
 
-    pilot_db = _pilot_state_path(args)
+    try:
+        pilot_db = _pilot_state_path(args)
+    except ValueError:
+        # No writer, dispatcher, keeper or pilot routes until the operator
+        # establishes which state is authoritative. Inspector can still run.
+        log.error("Pilot je vypnutý: nejednoznačná databáza rezervácií. Over konfiguráciu a pôvod súborov.")
+        return None
     pilot_journal_db = os.path.join(os.path.dirname(os.path.abspath(pilot_db)), "pilot_journal.sqlite3")
     pilot_audit_sock = getattr(args, "pilot_audit_socket", None) or os.environ.get("SUREBET_PILOT_AUDIT_SOCKET")
     pilot_audit_dir = (

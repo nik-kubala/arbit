@@ -102,18 +102,23 @@ class PilotDispatchV2(unittest.TestCase):
     def test_scanner_orientation_binds_two_native_home_picks_to_opposite_players(self):
         from ..execution.pilot_engine import PilotGate
         from ..execution.pilot_exec_bridge import arb_opp_to_pilot_opportunity
-        now = self.clock()
+        from ..execution.tests_pilot_limits_v2 import ENGINE_T0, PAIR, evidence, tests_broker_financial
+        from ..execution.tests_ticket_status_bridge import _fixture_statuses
+        self.clock.t = now = ENGINE_T0
         for i, (home, away) in enumerate((("Alfa", "Beta"), ("Beta", "Alfa"))):
-            picks = (contract.Selection("11", home, 2.10, contract.OPEN, "home"),
-                     contract.Selection("12", away, 1.80, contract.OPEN, "away"))
-            market = contract.Market("73", "Winner", picks, "unknown", contract.OPEN,
+            prefix = ("fortuna", "nike")[i]
+            picks = (contract.Selection(f"{prefix}-sel-1", home, (2.10, 2.15)[i], contract.OPEN, "home"),
+                     contract.Selection(f"{prefix}-sel-2", away, 1.80, contract.OPEN, "away"))
+            market = contract.Market(f"{prefix}-mkt-1", "Winner", picks, "unknown", contract.OPEN,
                                      contract.Semantics("winner", 2, scope="na"),
                                      observed_at=now - 3, confirmed_at=now - 3)
-            self.push(i, contract.Fixture(str(50000 + i), f"{home} - {away}", "tennis", now, 300.0, (market,),
+            self.push(i, contract.Fixture(f"{prefix}-fix-1", f"{home} - {away}", "tennis", now, 300.0, (market,),
                                           sport="tennis", home=home, away=away, start=now + 400,
-                                          competition="Lab Cup", refs={"sportradar": "999"}))
+                                          competition="Lab Cup", refs={"sportradar": "999"},
+                                          url=("https://www.ifortuna.sk/zapas/50000",
+                                               "https://www.nike.sk/tipovanie/zapas/50001")[i]), book=PAIR[i])
         self.search._lane_run(self.lane, self.search._input(), None, self.search.compare.run["id"])
-        (view,), _, current = self.snapshots[-1]
+        (view,), seq, current = self.snapshots[-1]
         self.assertTrue(current(view["key"]))
         self.assertEqual({(l["outcome"], l["native_role"]) for l in view["legs"]},
                          {("home", "home"), ("away", "home")})
@@ -122,6 +127,45 @@ class PilotDispatchV2(unittest.TestCase):
                                   allow_unverified_pilot=False, max_stake_eur=25)
         self.assertTrue(gate.allowed, gate.blocks)
         self.assertEqual({l.native_orientation for l in opp.legs}, {"same", "swapped"})
+
+        # Replay the same native fixtures with the opposite canonical header as well.
+        mirror = dict(view, event=dict(view["event"], home="Beta", away="Alfa"),
+                      legs=[dict(l, native_orientation="swapped" if l["bookmaker"] == PAIR[0] else "same",
+                                 outcome="away" if l["bookmaker"] == PAIR[0] else "home") for l in view["legs"]])
+        for row, swapped in ((view, 1), (mirror, 0)):
+            for wrong in (False, True):
+                with self.subTest(swapped=swapped, wrong=wrong), _fixture_statuses():
+                    lab = tests_broker_financial.BrokerFinancial()
+                    try:
+                        lab.setUp()
+                        def provider(_, adapters):
+                            for book, adapter in adapters.items():
+                                side = "away" if wrong and book == PAIR[swapped] else "home"
+                                def submit(*a, send=adapter.submit_leg, ad=adapter, role=side, **kw):
+                                    result = send(*a, **kw)
+                                    ad.archived = dict(ad.archived, outcome=role)
+                                    return replace(result, outcome=role, provider_receipts=[
+                                        dict(item, outcome=role) for item in result.provider_receipts])
+                                adapter.submit_leg = submit
+                        result, journal, _ = lab._socket_attempt(arm_with_engine=True,
+                            pilot_costs=evidence(now, market_id="h2h"), candidate=(row, seq, current), instrument=provider)
+                        self.assertIsNotNone(result)
+                        self.assertEqual(lab.presses, list(PAIR[:swapped+1] if wrong else PAIR))
+                        self.assertEqual(result.halt_triggered, wrong)
+                        if not wrong:
+                            self.assertEqual(result.status.value, "HEDGED", result.reason)
+                            self.assertEqual(lab.rereads, lab.presses)
+                            with lab.bridge.submission_snapshot() as db:
+                                sides = dict(db.execute("SELECT json_extract(native,'$.bookmaker'),"
+                                                        "json_extract(native,'$.outcome') FROM tickets"))
+                            self.assertEqual(sides, {PAIR[swapped]: "away", PAIR[1-swapped]: "home"})
+                            proofs = [e.payload["provider_proof"]["outcome"]
+                                      for e in journal.list_entries(result.execution_id)
+                                      if e.command_kind in ("LEG1_CONFIRM", "LEG2_CONFIRM")]
+                            self.assertEqual(proofs, ["home", "home"])
+                        journal.verify_execution_integrity(result.execution_id)
+                    finally:
+                        lab.doCleanups()
 
     def test_scanned_offer_without_ticket_deadline_needs_independent_preparation(self):
         from ..execution.tests_pilot_limits_v2 import ENGINE_T0, PAIR, evidence, tests_broker_financial
@@ -144,11 +188,32 @@ class PilotDispatchV2(unittest.TestCase):
         (view,), seq, current = self.snapshots[-1]
         opp = arb_opp_to_pilot_opportunity(view, now_ts=now, live_mode=True, pilot_v2=True)
         self.assertTrue(all(leg.ticket_storno_deadline_at is None for leg in opp.legs))
-        for fault in (None, "no_prepare"):
+        for fault in (None, "no_prepare", "reject2"):
             with self.subTest(fault=fault), _fixture_statuses():
                 lab = tests_broker_financial.BrokerFinancial()
                 try:
                     lab.setUp()
+                    if fault == "reject2":
+                        from ..execution import pilot_engine
+                        def delayed_response(owner, adapters):
+                            send = adapters[PAIR[1]].submit_leg
+                            def late(*args, **kwargs):
+                                sub = send(*args, **kwargs)
+                                owner.now = now + 6.5
+                                return replace(sub, observed_at=owner.now, provider_receipts=[
+                                    dict(r, observed_at=owner.now, provider_at=owner.now) for r in sub.provider_receipts])
+                            adapters[PAIR[1]].submit_leg = late
+                        with patch.object(pilot_engine, "receipt_window_seconds", side_effect=[6, 600, 600]):
+                            result, journal, adapters = lab._socket_attempt(fault, arm_with_engine=True,
+                                pilot_costs=evidence(now), candidate=(view, seq, current), instrument=delayed_response)
+                        self.assertEqual(result.status.value, "STORNO_CONFIRMED", result.reason)
+                        self.assertEqual(lab.presses, list(PAIR))
+                        self.assertEqual(len(adapters[PAIR[0]].cancel_calls), 1)
+                        self.assertEqual(lab.contracts[0].press_deadline_at, now + 1)
+                        self.assertEqual(journal.get_execution(result.execution_id).runtime["leg1_storno_deadline_at"],
+                                         now + 7)
+                        journal.verify_execution_integrity(result.execution_id)
+                        continue
                     result, journal, _ = lab._socket_attempt(fault, arm_with_engine=True,
                         pilot_costs=evidence(now), candidate=(view, seq, current))
                     self.assertIsNotNone(result, [s["reason_code"] for s in lab.store.get_recent_skips()])
