@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -783,9 +784,15 @@ class DispatchRecovery(unittest.TestCase):
         return lab
 
     def test_collection_stop_drains_only_the_accepted_attempt(self):
+        from ..server import phase_b_guard
+
         for after in ("start_attempt", "prepare_parallel", "submit_leg"):
             with self.subTest(after=after), _fixture_statuses():
                 lab = self.lab()
+                run = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                active = run / "active"
+                active.symlink_to(run, target_is_directory=True)
+                os.link(active, run / "admitted", follow_symlinks=False)
                 original = broker.ExecBrokerHandler.handle
                 stopped, denied = [], []
 
@@ -793,6 +800,7 @@ class DispatchRecovery(unittest.TestCase):
                     out = original(h, req)
                     if req["op"] == after and out.get("ok") and not stopped:
                         stopped.append(h)
+                        active.unlink()
                         lab.clear = False
                         lab.mem = 7 * 1024**2
                         h._stopping = lambda: True
@@ -805,12 +813,15 @@ class DispatchRecovery(unittest.TestCase):
                             denied.append(original(h, dict(op="finish_attempt", attempt_id=A)).get("error"))
                     return out
 
-                with patch.object(broker.ExecBrokerHandler, "handle", handle):
-                    result, journal, _ = lab._socket_attempt(arm_with_engine=True, pilot_costs=evidence(ENGINE_T0))
+                with patch.object(broker.ExecBrokerHandler, "handle", handle), \
+                        patch.multiple(phase_b_guard, RUN=run, ACTIVE=active):
+                    result, journal, _ = lab._socket_attempt("collector_offline", arm_with_engine=True,
+                                                             pilot_costs=evidence(ENGINE_T0))
                 self.assertEqual(len(stopped), 1)
                 self.assertEqual(denied, ["guard_stopped"] * 4)
                 self.assertEqual(result.status, PilotAttemptStatus.HEDGED, result.status)
                 self.assertEqual(lab.presses, list(PAIR))
+                self.assertEqual(lab.reached.count("drain_proof"), 0 if after == "submit_leg" else 2)
                 self.assertIsNone(stopped[0]._active_attempt_id)
                 self.assertFalse(lab.store.pending_submits())
                 journal.verify_execution_integrity(result.execution_id)
@@ -824,6 +835,43 @@ class DispatchRecovery(unittest.TestCase):
         self.assertFalse(lab.rereads)
         self.assertFalse(lab.store.pending_submits())
         self.assertIsNone(lab.store.pilot_reservation(A))
+
+    def test_collector_outage_cannot_grant_a_drain_without_the_original_guard(self):
+        from ..server import phase_b_guard
+
+        for case in ("still_running", "never_bound", "replaced", "emergency"):
+            with self.subTest(case=case), _fixture_statuses():
+                lab = self.lab()
+                run = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                active = run / "active"
+                if case != "never_bound":
+                    active.symlink_to(run, target_is_directory=True)
+                    os.link(active, run / "admitted", follow_symlinks=False)
+                original = broker.ExecBrokerHandler.handle
+                stopped = []
+
+                def handle(h, req):
+                    out = original(h, req)
+                    if req["op"] == "prepare_parallel" and out.get("ok"):
+                        stopped.append(True)
+                        lab.clear = False
+                        if case == "replaced":
+                            active.unlink()
+                            active.symlink_to(run, target_is_directory=True)
+                        elif case == "emergency":
+                            active.unlink()
+                            (run / "surebet-phase-b-exec-stop.pending-test").touch()
+                    return out
+
+                with patch.object(broker.ExecBrokerHandler, "handle", handle), \
+                        patch.multiple(phase_b_guard, RUN=run, ACTIVE=active):
+                    result, journal, _ = lab._socket_attempt("collector_offline", arm_with_engine=True,
+                                                             pilot_costs=evidence(ENGINE_T0))
+                self.assertEqual(stopped, [True])
+                self.assertNotIn("drain_proof", lab.reached)
+                self.assertFalse(lab.presses)
+                self.assertTrue(result.halt_triggered)
+                journal.verify_execution_integrity(result.execution_id)
 
     def test_any_hedge_price_change_cancels_the_first_ticket_once_before_second_intent(self):
         for price in ("2.14", "2.16"):

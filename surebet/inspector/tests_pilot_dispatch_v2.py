@@ -45,13 +45,13 @@ class PilotDispatchV2(unittest.TestCase):
         self.order.append("snapshot")
         self.snapshots.append((opps, snapshot_seq, is_current))
 
-    def push(self, i, fx=None):
+    def push(self, i, fx=None, *, ttl=600):
         book = ("FortunaSK", "Tipos")[i]
         self.endpoint.listed.add((book, "prematch"))
         prev = self.seq.get(i, 0)
         batch = contract.Batch(
             book, "prematch", "test", prev + 1, contract.DELTA if prev else contract.SNAPSHOT,
-            self.clock(), contract.Health(True, "ok", ttl=600), after=prev or None,
+            self.clock(), contract.Health(True, "ok", ttl=ttl), after=prev or None,
             fixtures=(fx,) if fx else (), removed=() if fx else (f"f{i}",))
         self.assertEqual(self.hub.push(book, batch.source, contract.to_json(batch)).status, "applied")
         self.seq[i] = prev + 1
@@ -64,6 +64,7 @@ class PilotDispatchV2(unittest.TestCase):
             fid = str(50000 + i) if numeric_ids else f"f{i}"
             fx = contract.Fixture(fid, "Alfa FC - Beta United", "soccer", now, 300.0, (market,),
                                   sport="soccer", home="Alfa FC", away="Beta United", start=now + 400,
+                                  url="https://www.ifortuna.sk/zapas/50000" if numeric_ids and not i else None,
                                   competition="Liga", refs={} if provisional else {"sportradar": "999"})
             if not i:
                 self.fx = fx
@@ -280,6 +281,70 @@ class PilotDispatchV2(unittest.TestCase):
         self.assertTrue(self.claim())
         self.evidence.return_value = EvidenceSnapshot(self.clock(), True, (), frozenset({"FortunaSK:f0|Tipos:f1"}))
         self.assertFalse(self.claim())
+
+    def test_guard_drain_rechecks_original_targets_and_vetoes_after_collector_silence(self):
+        from ..execution.pilot_exec_bridge import PilotArbDispatcher
+
+        self.scan(provisional=True, numeric_ids=True)
+        self.push(0, self.fx, ttl=2)
+        (view,), seq, current = self.snapshots[-1]
+        store = SimpleNamespace(live_policy=lambda: {}, get_config=lambda: SimpleNamespace(
+            pilot_policy="pilot_policy/v2"))
+        engine = SimpleNamespace(store=store, get_status=lambda **_: dict(mode="live", pilot_policy="pilot_policy/v2"))
+        disp = PilotArbDispatcher(engine, clock=self.clock)
+        self.addCleanup(disp.stop)
+        disp.notify_opportunities([view], snapshot_seq=seq, is_current=current)
+        reached = []
+
+        def execute(opp, *, dispatch_claim, **kwargs):
+            reached.append(opp.opportunity_id)
+            self.assertTrue(dispatch_claim(self.clock()))
+            self.clock.t += 3
+            self.search._lane_run(self.lane, self.search._input(), None, self.search.compare.run["id"])
+            self.assertEqual(self.snapshots[-1][0], [])
+            disp.notify_opportunities([], snapshot_seq=self.snapshots[-1][1])
+            self.assertFalse(dispatch_claim(self.clock()))
+            self.assertTrue(dispatch_claim(self.clock(), guard_drain=True))
+            with patch.object(self.rev, "state_for", return_value={"status": "invalidated"}):
+                self.assertFalse(dispatch_claim(self.clock(), guard_drain=True))
+            with patch.dict(self.row, operator_blocked=True):
+                self.assertFalse(dispatch_claim(self.clock(), guard_drain=True))
+            with patch.object(arb, "evidence_snapshot", return_value=EvidenceSnapshot(
+                    self.clock(), True, (), frozenset({"FortunaSK:50000|Tipos:50001"}))):
+                self.assertFalse(dispatch_claim(self.clock(), guard_drain=True))
+            self.push(0, replace(self.fx, markets=()))
+            self.assertFalse(dispatch_claim(self.clock(), guard_drain=True))
+            self.push(0, self.fx)
+            self.assertFalse(dispatch_claim(self.clock(), guard_drain=True))
+            return SimpleNamespace(allowed=True, mode="LIVE", attempt_id="unit", status=SimpleNamespace(value="done"))
+
+        engine.execute_opportunity = execute
+        disp.process_batch([view], snapshot_seq=seq, is_current=current)
+        self.assertEqual(reached, [self.key])
+
+    def test_guard_drain_distinguishes_producer_bye_from_revocation(self):
+        self.scan()
+        (view,), _, current = self.snapshots[-1]
+        pair = view["legs"][0]["bookmaker"], "prematch"
+        inst = SimpleNamespace(bye=False, run=1, last_seen=self.clock(), streams={pair: SimpleNamespace(run=1)})
+        fleet = SimpleNamespace(instances={"lab": inst}, producers=SimpleNamespace(families=lambda: {}),
+                                declared_families=lambda _: {})
+        available = {pair: (None, 1)}
+        with patch.object(self.hub, "fleet", fleet), patch.object(
+                self.hub, "_available", side_effect=lambda *args: dict(available)):
+            self.assertFalse(current(self.key, guard_drain=True))
+            self.assertTrue(current(self.key))
+            inst.bye = True
+            for why in ("producer_bye", "producer_silent: 30s bez obálky"):
+                available[pair] = (why, 1)
+                self.assertFalse(current(self.key))
+                self.assertTrue(current(self.key, guard_drain=True))
+            for why in ("producer_removed", "bookmaker_not_allowed", "previous_run", "producer_unknown"):
+                available[pair] = (why, 1)
+                self.assertFalse(current(self.key, guard_drain=True))
+            available[pair] = ("producer_bye", 1)
+            self.push(0, replace(self.fx, live=True))
+            self.assertFalse(current(self.key, guard_drain=True))
 
     def test_veto_during_native_read_and_unavailable_source_fail_closed(self):
         self.scan()

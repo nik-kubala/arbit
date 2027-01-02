@@ -2744,7 +2744,7 @@ class PilotEngine:
         record_active_hours_skip: bool = True,
         allow_single_dry_run_when_off: bool = False,
         expected_mode: str | None = None,
-        dispatch_claim: Callable[[float], bool] | None = None,
+        dispatch_claim: Callable[..., bool] | None = None,
         dispatch_stopped: Callable[[], bool] | None = None,
     ) -> PilotAttemptResult:
         """Evaluate and execute one candidate opportunity in current pilot mode (DRY_RUN or LIVE)."""
@@ -3185,6 +3185,10 @@ class PilotEngine:
 
         # Preflight may block. Reclaim against the current episode and wall clock,
         # then release all search locks before the store checks the armed mode.
+        guard = None
+        if pilot_v2 and not is_dry_run and self._exec_client is not None:
+            from ..server import phase_b_guard
+            guard = phase_b_guard.GuardLease(phase_b_guard.ACTIVE)
         if dispatch_claim is not None:
             now = self._now(now_ts)
             if not dispatch_claim(now):
@@ -4910,11 +4914,25 @@ class PilotEngine:
                 except Exception:
                     return True
 
+            def first_leg_current(at):
+                # Only reachable after start_attempt accepted this reservation and both
+                # slots were prepared. Never interpret a missing initial lease as STOP.
+                if dispatch_claim is None or dispatcher_stopped():
+                    return False
+                if guard is not None and guard.identity is not None and guard.lost():
+                    try:
+                        guard.path.stat()
+                    except FileNotFoundError:
+                        return (not phase_b_guard.emergency() and time.monotonic() < guard.deadline
+                                and dispatch_claim(at, guard_drain=True) is True)
+                    return False  # replacement guard or ownership change
+                return dispatch_claim(at) is True
+
             def press_current(deadline, book, phase, amount):
                 """The snapshot lease is still held here. Sample both clocks after all slow checks."""
                 # The entry claim includes BOTH original prices. After a fill the fresh
                 # hedge, reservation and D2 govern; a dispatcher STOP still vetoes either leg.
-                if phase == "LEG1" and (dispatch_claim is None or dispatch_claim(self._now()) is not True):
+                if phase == "LEG1" and not first_leg_current(self._now()):
                     return False
                 floor = self.journal.max_recorded_at(execution_id)
                 claims = self.store.pending_submits()
@@ -4964,7 +4982,7 @@ class PilotEngine:
                                 and bratislava_local_dt(proof_at).date() == bratislava_local_dt(now).date()
                                 and (press_current(first_deadline, book1, "LEG1", planned_s1)
                                      if press_clock and lease is not None else
-                                     dispatch_claim(proof_at) is True and self._now() < validity
+                                     first_leg_current(proof_at) and self._now() < validity
                                      and (not press_clock or press_clock.check(validity, clock_now) >= clock_now)))
                     current = browser_proof()
                 except Exception:

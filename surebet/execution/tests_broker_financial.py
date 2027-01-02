@@ -416,7 +416,13 @@ class BrokerFinancial(unittest.TestCase):
                 return call(payload, **kwargs)
             client.call = disconnect
 
-        def claim(_):
+        def claim(_, *, guard_drain=False):
+            if fault == "collector_offline":
+                # Only this booked attempt may use the retained evidence after collection stops.
+                if guard_drain:
+                    self.reached.append("drain_proof")
+                    return not self.clear and store.get_config().active_attempt_id == A
+                return self.clear
             if fault == "withdraw_before_rpc":
                 return not journal.list_intents(f"pilot-{A}")
             if fault == "withdraw_after_fill" and self.presses:

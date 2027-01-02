@@ -2307,7 +2307,7 @@ class ArbSearch:
                 return False
         return True
 
-    def _pilot_candidate_current(self, lane, view, active, until):
+    def _pilot_candidate_current(self, lane, view, active, until, *, retained=None):
         """Read only the native targets and rivals, even inside an older Hub snapshot."""
         evidence = evidence_snapshot(now=self._clock())
         if not evidence.available:
@@ -2317,7 +2317,20 @@ class ArbSearch:
         def identity(scanned, lanes, now, **kwargs):
             return self._alert_identity(scanned, lane, lanes, evidence, cleared, now, **kwargs)
 
-        snap = self._alert_snapshot(view["legs"], until, active, identity)
+        if retained is None:
+            snap = self._alert_snapshot(view["legs"], until, active, identity)
+        else:
+            snap, revision = retained
+            if evidence.revision != revision or self._clock() < snap.now:
+                return None
+            # Keep the original producer and its authority. Only the end of
+            # heartbeats may be excused, never a new run or a revoked source.
+            avail = self.hub._available(snap.owners, self._clock())
+            for pair in snap.owners:
+                old, new = snap.avail.get(pair), avail.get(pair)
+                if new != old and not (old and new and old[0] is None and old[1] == new[1]
+                                       and (new[0] == "producer_bye" or (new[0] or "").startswith("producer_silent:"))):
+                    return None
         if snap is None:
             return None
         sb, _, native = active
@@ -2353,13 +2366,15 @@ class ArbSearch:
                     or (fx.name, market.name, sel.name) != (
                         leg["event_name"], leg["market_name"], leg["selection_name"])):
                 return None
-            deadline = min(deadline, fx.start, hit[1] if hit[1] is not None else math.inf)
+            deadline = min(deadline, fx.start)
+            if retained is None and hit[1] is not None:
+                deadline = min(deadline, hit[1])
         # A pair may have been vetoed during Fleet I/O. A changed registry
         # also invalidates the diagnostic rating until the next scan.
         if (evidence_snapshot(now=self._clock()).revision != evidence.revision
                 or native is not None and evidence.revision != lane._diagnostic_revision):
             return None
-        return snap, identity, deadline
+        return snap, identity, deadline, evidence.revision
 
     def _notify_pilot_dispatcher(self, *, before_revalidation=False) -> bool:
         """Return False only when the scan should defer the legacy notification."""
@@ -2405,28 +2420,38 @@ class ArbSearch:
                 for o in opps:
                     o["pilot_dispatched_at"] = dispatched_at
 
-            def check_current(key):
+            # One dispatcher examines one candidate at a time. Retain only the
+            # last successful point read, never the enclosing full Hub snapshot.
+            retained = {}
+
+            def check_current(key, guard_drain):
                 # Read native offers outside the search lock, then fence manual replacements.
                 from ..execution.pilot_settlement import publication_scope
                 if key not in present or self._pilot_v2_enabled(disp) is not v2:
                     return False
                 view, fingerprint = owners[key]
+                if guard_drain and (not v2 or key not in retained):
+                    return False
                 if v2:
                     until = time.monotonic() + 1.0
-                    current = self._pilot_candidate_current(lane, view, scanned[key], until)
+                    current = self._pilot_candidate_current(lane, view, scanned[key], until,
+                                                            retained=retained[key] if guard_drain else None)
                     if not current:
                         return False
                 elif not revalidator.pilot_still_current(view["revalidation"]["legs"], self._clock()):
                     return False
                 with (_alert_lock(self._lock, until) if v2 else self._lock) as acquired:
                     if (not acquired or not self.running or self.pilot_dispatcher is not disp
-                            or self._pilot_present.get(key) != present[key]
                             or getattr(self, "_worker_id", 0) != worker
                             or self.lanes.get("A") is not lane or self.revalidator is not revalidator
                             or self._archive_ram_blocked()):
                         return False
                     row = lane.opps.get(key)
-                    if (not row or row["state"] != "active"
+                    lost_feed = (guard_drain and row and row["state"] == "invalid"
+                                 and row.get("end_cause") in ("stream_unavailable", "eligibility")
+                                 and key not in self._pilot_present and key not in lane._blocked_rows)
+                    if (not row or not lost_feed and (row["state"] != "active"
+                                                       or self._pilot_present.get(key) != present[key])
                             or row.get("active_since") != view.get("active_since") or row.get("live")
                             or _opp_fingerprint(row) != fingerprint
                             or publication_scope(row) != publication_scope(view)
@@ -2438,19 +2463,25 @@ class ArbSearch:
                     if revalidator is None:
                         return False
                     if v2:
-                        active = lane._active.get(key)
-                        snap, identity, deadline = current
+                        active = scanned[key] if lost_feed else lane._active.get(key)
+                        snap, identity, deadline, revision = current
                         if (not active or self._worker_stopping or self._current_run_id_locked() != run
                                 or any(row.get(k) != view.get(k) for k in ("legs", "match_confidence", "profit"))
                                 or any(a.quote.continuity != b.quote.continuity
                                        for a, b in zip(active[0].legs, scanned[key][0].legs, strict=True))
-                                or not self._alert_snapshot_current(snap, until, active, identity, wait=True)):
+                                or not self._alert_snapshot_current(snap, until, active, identity, wait=True,
+                                                                    retained=guard_drain)):
                             return False
                         status = self._pilot_candidate_status(row, revalidator.state_for(key))
                         now = self._clock()
-                        return (now < deadline and time.monotonic() < until
-                                and self._alert_heartbeats_current(snap.avail, now)
-                                and self._pilot_candidate(row, active, status, now))
+                        if (now >= deadline or time.monotonic() >= until
+                                or not guard_drain and not self._alert_heartbeats_current(snap.avail, now)
+                                or not self._pilot_candidate(view if lost_feed else row, active, status, now)):
+                            return False
+                        if not guard_drain:
+                            retained.clear()
+                            retained[key] = snap, revision
+                        return True
                     rv = revalidator.state_for(key)
                     prior = view["revalidation"]
                     if (rv["status"] in ("refreshing", "invalidated")
@@ -2464,9 +2495,9 @@ class ArbSearch:
                         return lane._estimated_live(row, rv, running=True, row_now=now)
                     return lane._current_proof(row, rv, rv.get("allocation"), now=now)
 
-            def is_current(key):
+            def is_current(key, *, guard_drain=False):
                 try:
-                    return check_current(key)
+                    return check_current(key, guard_drain)
                 except Exception as exc:
                     log.warning("Pilot snapshot unavailable: %s", type(exc).__name__)
                     return False
@@ -2599,7 +2630,7 @@ class ArbSearch:
                 return False
         return True
 
-    def _alert_snapshot_current(self, snap: Snapshot, until, active, identity, *, wait) -> bool | None:
+    def _alert_snapshot_current(self, snap: Snapshot, until, active, identity, *, wait, retained=False) -> bool | None:
         """Fence updates during authority resolution or a wait for the search lock.
 
         A source cursor also advances on unrelated matches. Compare each target
@@ -2624,7 +2655,9 @@ class ArbSearch:
                     return False
                 store = lanes[bk].store
                 targets = {fx.id for stream in streams for fx in stream.fixtures}
-                current = self._alert_streams(store, bk, targets, now)
+                # During Guard drain only, compare the live store against the
+                # admitted content at its original source TTL. Identity uses now.
+                current = self._alert_streams(store, bk, targets, snap.now if retained else now)
                 if len(current) != len(streams):
                     return False
                 for old in streams:

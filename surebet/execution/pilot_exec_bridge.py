@@ -2240,9 +2240,15 @@ class PilotArbDispatcher:
                 with self._lock:
                     return self._stop
 
-            def claim(at: float) -> bool:
+            def claim(at: float, *, guard_drain=False) -> bool:
                 if v2 and not self.pilot_v2_enabled():
                     return False
+                if guard_drain:
+                    # The normal queue withdraws on producer silence. Only ArbSearch
+                    # can distinguish that from an actual revocation of this selection.
+                    return (v2 and run_mode == "LIVE" and not self._opportunity_stopped(opp)
+                            and is_current(opp.opportunity_id, guard_drain=True) is True
+                            and not dispatch_stopped())
                 if not v2 and run_mode == 'LIVE' and (not at < opp.extra['actionable_until'] or not all(
                         type(l.confirmed_at) in (float,int) and 0 < l.confirmed_at <= at for l in opp.legs)):
                     return False
