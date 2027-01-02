@@ -12,7 +12,38 @@
   UI po uložení režimu nesmie potvrdiť zelené zapnutie. Pripravenosť automatiky negarantuje
   dostupnosť konkrétnej dvojice. Obsadený prehliadač nesmie zdržať stav ostatných.
 
-- LIVE pilot: `settlement_proof/v1` vyžaduje všetkých 13 stavov `exception_status`, explicitné prázdne
+### Opakovaný pilot
+
+- `/api/pilot/config` prijíma `{"pilot_policy":"pilot_policy/v2"}` samostatne pri vypnutom LIVE
+  bez aktívneho pokusu a otvorených podaní. Výber prežije reštart, zapnutie LIVE nie.
+  Stav vracia `pilot_policy`, `pilot_policy_limits` a `pilot_live_pairs`. Ide o usporiadané
+  dvojice so spoločným overením brokera, účtov, relácií, politiky a prístupov. Pri zapínaní
+  sa kontrola opakuje. Každý trh vyžaduje vlastné platné náklady.
+- `pilot_plan/v2`: dve rôzne kancelárie, zhodný šport a trh, úplné pokrytie, natívne výbery,
+  presné ceny ako `str(Fraction)` a celé eurá. Identita ≥60 %, rozdiel štartov ≤900 s.
+  Chýbajúce overenie pravidiel a rozdiel pri odklade sú varovania. Konflikt identity, trhu
+  alebo protichodný dôkaz blokuje. Nečaká sa na revalidáciu, vek kurzu skenera a odstup
+  15 s pred začiatkom sa neuplatnia. Platí začiatok zápasu a prípadný koniec platnosti identity.
+- Od 08:00 do pohyblivého konca 23:30–01:30 v Bratislave. Stropy 25 € spolu, 24 € na nohu,
+  strata vrátane nákladov 25 € na pokus a 1 000 € za deň. Čisté ROI ≥1 %. Prísnejšia politika
+  ostáva účinná. Každá kancelária má najviac tri tikety za miestny deň podľa času podania.
+  Neisté podanie čerpá miesto, dokázané zamietnutie ho uvoľní. Pokusy nemajú dennú kvótu.
+- LIVE `start_attempt` potvrdí `preflight=pilot_authorization/v2`. V jednom okamihu je prípustná
+  jedna rezervácia. Viaže pokus, plán, náklady, limity a čas do najskoršej z hraníc: 120 s,
+  platnosť sadzieb, identity a oba začiatky. Ďalší pokus potrebuje nové povolenie a bezpečne
+  uzavretý predchádzajúci pokus. DRY posiela plán len na prípravu a overené upratanie.
+- Zostatky z prípravy pochádzajú zo stránky príslušného účtu (najviac 60 s). Dennú zálohu
+  a 24 h kontrolu výpisu v2 nepoužíva na schválenie pokusu. Zápisy, kontrola rizika, otvorené
+  spory a nezosúladené podania v BetTrackeri zostávajú záväzné.
+- Obe prípravy bežia súbežne. Po každom prijatí broker v tom istom RPC nezávisle prečíta
+  detail tiketu. Klient overí oba doklady; pri neistote HALT bez opakovania. Po prijatí
+  prvej nohy znovu over druhú. Pri zmene kurzu druhej nohy prejdi na storno prvej.
+  Rezerva na storno je 5 s. Automatický Guard STOP uzavrie príjem; výnimku na dokončenie
+  má len už prijatý pokus v2, so všetkými skoršími lehotami. Núdzový STOP ostáva účinný.
+
+### Mikrorežim `legacy_micro/v1`
+
+- `settlement_proof/v1` vyžaduje všetkých 13 stavov `exception_status`, explicitné prázdne
   `risk_codes` aj publikačné `settlement_risk_codes`. `event.pilot_plan` v PLAN a snímke uchováva
   rovnaký dôkaz, vrstvy a nezávislé natívne údaje oboch výberov v poradí podania vrátane verzií
   pravidiel, typu trhu, obdobia, jednotky, čiary a vkladov. Obe kontroly porovnajú PLAN aj čerstvé
@@ -31,6 +62,8 @@
   `event.reservation_binding` a `event.net_terms`. Na obe nohy platí jediná rezervácia 100 + 100 centov;
   odmietnutie, polnoc, vratka, reštart ani ACK ju neobnovia. Ukončenie pokusu vždy vypne LIVE.
   Pred stiskom broker nezávisle číta aj aktuálny zámer, STOP, incidenty a generáciu pádu.
+### Spoločné kontroly a obnova
+
 - Pri zapnutí, rezervácii, oboch zámeroch a povolení stisku musí byť doložená disponibilita oboch
   účtov. Samotné `adjust`, neznámy údaj či otvorený spor nestačí. Denný limit v Bratislave zahŕňa
   realizované straty, náklady a zvyšné riziko. Odpis nahradí vlastnú rezervu iba raz. Čakajúci kredit
@@ -62,8 +95,8 @@
 - Nenulový `SUM(entries.turnover)` pri neprijatom tikete alebo rozpor s `legacy_map` znamená `submission_conflict` aj po vratke. Blokuje `close`, `resume` a `resolve_review` tiketu či celej operácie (`409`); detail označí revíziu `resolution_blocked`. Zápis na inej nohe ani výpis nesmú uvoľniť identitu operácie; `versions.submission_conflicts` pri rozpore uchová ID sporných tiketov podľa operácie pre `as_of_seq`. Opakované prijatie s rovnakými údajmi vráti `seq` jediného aktívneho dokladu vrátane prehratého `record_external`.
 - Pred LIVE musia oba adaptéry preukázať `receipt_binding_verified` (predvolene `false`). Broker túto hodnotu zapisuje do metadát prípravy a pred podaním znova kontroluje adaptér, `market_id`, `selection_id`, vklad a kurz. Žiadny produkčný adaptér zatiaľ väzbu nepotvrdil.
 - `submit_leg`: jediný doručený stisk a jediný `provider_receipt/v1` so zhodou `bookmaker`, `leg`, `fixture`, `market_id`, `selection_id`, `outcome` a `intent_id` aj pri čiastočnom prijatí a odmietnutí. Priamo platí `podanie ≤ stisk ≤ provider_at ≤ observed_at ≤ príjem < podanie + 15 s`. Prijatie viaže tiket, centy, presný kurz a `stisk ≤ accepted_at ≤ provider_at`. Odmietnutie nesmie obsahovať tiket, plnenie ani storno podmienky. Nejasnosť znamená `UNCERTAIN`, HALT a zachovanie expozície. Audit `leg1/leg2.submit_identity` obsahuje odtlačky.
-- `press_deadline/v1`: prvý stisk ohraničujú plán, príprava, oba začiatky, publikácia, cena a identita. `D1` je minimum plánu, prípravy, aktívneho termínu tiketu, prijatia plus prípustného okna, začiatku prvej nohy a skorších záväzných hraníc storna. `D2` je minimum `D1 − rezerva`, začiatku druhej nohy, nového potvrdenia ceny po prijatí plus 15 s a ostatných platných lehôt. Lokálny súhlas môže lehotu len skrátiť. Bez schválenej kladnej rezervy sa prvá noha nepodá. Po SQL/RPC pred stiskom platí STOP, `maximum žurnálu ≤ teraz < termín` a neobnoviteľný monotónny limit.
-- Aj prvý stisk musí predbehnúť najskorší limit plánu, prípravy a začiatku prvej nohy o viac než rezervu. Pôvodné ceny skenera podmieňujú vstup; po prijatí rozhoduje nový kurz druhej nohy, prepočet a D2 vrátane lehôt publikácie a identity. STOP dispečera platí pre obe nohy. Pred zápisom druhého pokynu ešte možno posúdiť storno. Po zápise pokynu vedie zlyhanie kontroly aj pred prvým RPC k HALT a ručnému overeniu. `pre_press_refused:<kód>` označuje miestny zákaz, nikdy odmietnutie poskytovateľom.
+- `press_deadline/v1`: prvý stisk ohraničujú plán, príprava, oba začiatky a identita. `D1` je minimum plánu, prípravy, aktívneho termínu tiketu, prijatia plus prípustného okna, začiatku prvej nohy a skorších záväzných hraníc storna. `D2` je minimum `D1 − rezerva`, začiatku druhej nohy a ostatných platných lehôt. Mikrorežim navyše kontroluje publikáciu, vek ceny a nové potvrdenie ceny plus 15 s. Lokálny súhlas môže lehotu len skrátiť. Bez schválenej kladnej rezervy sa prvá noha nepodá. Po SQL/RPC pred stiskom platí STOP, `maximum žurnálu ≤ teraz < termín` a neobnoviteľný monotónny limit.
+- Aj prvý stisk musí predbehnúť najskorší limit plánu, prípravy a začiatku prvej nohy o viac než rezervu. Po prijatí rozhoduje nová kontrola druhej nohy, prepočet a D2. STOP dispečera platí pre obe nohy. Pred zápisom druhého pokynu ešte možno posúdiť storno. Po zápise pokynu vedie zlyhanie kontroly aj pred prvým RPC k HALT a ručnému overeniu. `pre_press_refused:<kód>` označuje miestny zákaz, nikdy odmietnutie poskytovateľom.
 - Nové socketové plány označuje `event.receipt_schema=provider_receipt/v1`. Žurnál ukladá čas stisku, lehotu a `provider_proof`: pri prvej prijatej nohe `leg1_receipt/v1` s výslovnou aktiváciou a koncom ochrany, inak `submission_proof/v1`. Po HALT možno raz prečítať `query_ticket_status` pre pôvodný čakajúci tiket. Obnova znovu overí väzbu na pokyn, stisk a pôvodné podmienky. Bez uloženého dôkazu, pri rozpore alebo všeobecnej histórii zostáva ručná kontrola. Žiadne opakovanie stisku, predĺženie ochrany ani automatické zrušenie HALT.
 - `begin_storno` odovzdá najskorší platný `ticket_storno_deadline_at`. LIVE RPC `cancel_leg_online` vyžaduje `accepted_at ≤ requested_at ≤ teraz < ticket_storno_deadline_at ≤ event_start_at` a [spoločné nasadenie klienta a brokera](../deploy/phase-b/README.md#6-master-kill-switch-hardcoded-off--priorita-arm-a-disarm). Adaptér kontroluje čas pred oboma klikmi a počas doručenia udalostí. Po prvom stlačení vedie neistota k HALT bez opakovania.
 - Nová vratka vyžaduje `CancellationProof` a nezávislé `LedgerRefundConfirmation` (`refund_credit/v1`). `validate_refund_finality` overí kanceláriu, tiket, rozdielne referencie, celú istinu v centoch (`EUR`, `credit`, `storno_refund`) a poradie prijatie tiketu ≤ storno ≤ kredit ≤ pozorovanie ≤ príjem. Konečný stav musí byť overený pre kanceláriu a zdroj; zoznam je zatiaľ prázdny. `TicketStatusRequest.expected_stake_cents` napĺňa oba sumové aliasy RPC aj pri `None`. Historické prehratie nezakladá nový dôkaz.

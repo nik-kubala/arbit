@@ -86,9 +86,11 @@ na rovnaký inode ako odkaz `active` na proces guardu. Výmena guardu starý soc
 `StopPropagatedFrom` pokrýva príkaz STOP. Pri samovoľnom zániku guardu jeho `ExecStopPost`
 zaradí zastavenie oboch jednotiek bez čakania.
 
-- **Automatický STOP:** po strate guardu broker odmieta nové pokusy, prípravu, stisky a štart
-  prehliadača. Pre už prijatý `attempt_id` môže cez ďalšie spojenia dokončiť audit, overené
-  čistenie a ukončenie. Po doručení stisku pripúšťa jediné čítanie čakajúceho tiketu.
+- **Automatický STOP:** po strate guardu broker odmieta nové pokusy. Iba v2 s už prijatým
+  `attempt_id`, plánom a otvoreným auditom môže pokračovať v príprave, podaní a potvrdení
+  vrátane štartu potrebného prehliadača. Rozpracovaný `start_attempt` toto právo nezíska.
+  Mikrorežim zablokuje aj prípravu a stisky. Na dokončenie ostáva audit, overené čistenie
+  a ukončenie. Po doručení stisku je prípustné jediné čítanie čakajúceho tiketu.
   Storno vyžaduje preukázanú prvú nohu, zachovaný termín a neprítomnosť neistého či prijatého
   druhého podania. Pri doklade o storne bez vratky sú možné najviac dve čítania do 15 s.
 - **Čas na dokončenie:** `surebet/server/phase_b_guard.py` v `ExecStop` sleduje proces cez Linux
@@ -110,24 +112,26 @@ Kým sa obsah `current` nezhoduje s celým schváleným vydaním, ich väzby neo
 Použi `pilot-broker/phaseb-exec-units AKCIA` z overenej verzie Phase B (systemd ≥ 249). Bez `--apply`
 je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu jednotiek a kontrolu návratu.
 
-1. Po STOP najprv uchovaj dôkazy. `stop --apply` odstaví len exec pár aj bez guardu. Zachová `failed`
-   aj pri `trigger-limit-hit`. Pri `inactive` aj `failed` vyžaduje pre obe jednotky stabilný stav bez
-   čakajúcej úlohy, riadiaceho PID, hlavného PID služby a procesov v cgroup v2. Cesta socketu musí
+1. Po STOP najprv uchovaj dôkazy. `stop --apply` odstaví exec aj čítač rezervácií aj bez guardu.
+   Zachová `failed` aj pri `trigger-limit-hit`. Pri `inactive` aj `failed` vyžaduje pre oba páry
+   stabilný stav bez čakajúcej úlohy, riadiaceho PID, hlavného PID služby a procesov v cgroup v2. Obe cesty socketov musia
    chýbať v súborovom systéme aj v `/proc/1/net/unix`. Platí aj po `daemon-reload`, pri maske či
    chýbajúcej jednotke. Neúplný alebo meniaci sa dôkaz ponechá blokáciu štartu.
-2. `install --apply` pri odstavenom zbere nahradí obe jednotky a pridá guardu `60-phase-b-exec.conf`.
-   Nespúšťa ich. Broker aj `surebet/server/phase_b_guard.py` musia byť z rovnakého vydania v `/opt/surebet-phase-b/current`. Bežný
+2. `install --apply` pri odstavenom zbere nahradí všetky štyri jednotky a pridá guardu `60-phase-b-exec.conf`.
+   Nespúšťa ich. Broker, `surebet/execution/pilot_authority.py` aj `surebet/server/phase_b_guard.py`
+   musia byť z rovnakého vydania v `/opt/surebet-phase-b/current`. Bežný
    `provision-phase-b.sh` ani `surebet-release` túto inštaláciu nespravujú.
    **Pri zmene obsahu drop-inu** najprv over jeho zhodu s pôvodným vydaním, spusti `rollback --apply`
    z pôvodného vydania a až potom `install --apply` z nového. Neznámy súbor ani symlink nemaž a neprepisuj.
 3. Až po diagnostike, samostatnom schválení zberu a overení všetkých STOP použi `start --apply`.
-   Overí načítané väzby a odmietne dodatočné drop-iny exec páru. Len tento príkaz po overení
-   odstavenia oboch jednotiek uvoľní prípadný `failed` na exec páre. Spustí len socket.
+   Overí načítané väzby a odmietne dodatočné drop-iny oboch párov. Len tento príkaz po overení
+   odstavenia uvoľní prípadný `failed` na exec páre. Spustí len exec socket. Broker si vyžiada
+   socket čítača; ten spustí službu až pri prvej požiadavke.
    Socket vyžaduje aj dočasný odkaz `socket-start` na živý proces správcu v adresári guardu.
    Príkaz overí, že proces guardu aj schválenie ostali rovnaké. Obnova zberu sama socket
    nespúšťa. LIVE ostáva vypnuté.
 4. Pred návratom staršieho brokera pri odstavenom zbere použi `rollback --apply`: zastaví a zamaskuje
-   obe exec jednotky a odstráni vlastný drop-in. Starý neviazaný socket neobnovuj. Návrat do prevádzky
+   všetky štyri jednotky a odstráni vlastný drop-in. Starý neviazaný socket neobnovuj. Návrat do prevádzky
    vyžaduje opätovnú inštaláciu opravenej verzie a samostatný štart.
 
 **Núdzový STOP pri súbežnej zmene:** najprv `stop --apply`. Na spoločný zámok `surebetctl` čaká najviac
@@ -206,7 +210,36 @@ Nový broker odmietne LIVE `cancel_leg_online` od starého klienta bez `requeste
 nevynúti skorší termín tiketu. Pred povolením LIVE over rovnakú revíziu oboch procesov
 aj po prípadnom návrate na predošlú verziu. Pri nezhode nechaj LIVE vypnuté.
 
-### Skutočná priorita konfigurácie (od predvolenej po konečnú bránu)
+### Pilot v2
+
+Obsluha vyberá `pilot_policy/v2` oddelene od zapnutia LIVE. `PilotStore` pridá verziu
+do `pilot_config` s predvolenou hodnotou `legacy_micro/v1` a trvalé `pilot_finance_v2_reservations`.
+Pred migráciou odlož všetky databázy aj konfiguráciu podľa [postupu obnovy](../../tools/ops/recovery/README.md)
+a [pravidiel BetTrackera](../../docs/redesign-bettracker-api.md#zálohy-pred-nasadením).
+Pri návrate zachovaj všetky novšie doklady a generácie. Staršiu verziu nepúšťaj nad zmenenou
+schémou bez overenia kompatibility. Pri otvorenej expozícii zastav návrat a zosúlaď stav.
+
+- Pri nasadení a reštarte ostáva LIVE vypnuté. V overenom nasadení musí byť povolený aj
+  prevádzkový režim procesu. Obsluha má jeden prepínač LIVE a samostatný HALT.
+  V2 nepoužíva `live-armed`, USB ani jednorazový finančný súhlas. Nový pokus vyžaduje
+  `MemAvailable ≥ 9 GiB`, CPU PSI `some avg10 < 35 %`, aktívny guard a žiadny STOP.
+- `PHASE_B_PILOT_DB=unix:/run/surebet-phase-b-pilot-authorization.sock` je jediná produkčná
+  adresa. Socket vytvorí systemd (`root:surebet-exec`, `0660`). Čítač pod `surebet-server`
+  overí UID klienta a číta pôvodnú DB Inspectora iba na čítanie. Broker overí UID poslucháča,
+  zhodu pokusu, plán, náklady a čas. Chyba čítača uzavrie podanie. Nezdieľaj adresár DB.
+- Náklady: `/etc/surebet-phase-b/kill-switch/pilot-costs.json` vo vlastníctve roota,
+  čitateľné brokerom, bez symlinkov. `pilot_cost_table/v2.entries` obsahuje po jednom
+  `pilot_costs/v2` pre usporiadanú dvojicu a trh: revízia, zdroj, čas pozorovania a expirácie,
+  výsledky a dve polia po 24 nezáporných celých nákladov v centoch pre vklady 1 až 24 €.
+  Aj nulový náklad vyžaduje dôkaz. Neúplný, duplicitný alebo expirovaný záznam nestačí.
+- Pred povolením vyžaduj rovnakú revíziu Inspectora, brokera a čítača, potvrdený doklad
+  a nezávislé čítanie histórie oboch adaptérov, na prvej nohe aj potvrdenú konečnú vratku.
+  Historické porovnanie `check_historical_receipt` potrebuje pôvodný doklad aj neskorší detail.
+  Samo nepovoľuje LIVE. Prázdne `pilot_live_pairs` blokujú zapnutie.
+- Po nasadení pri LIVE OFF skontroluj `automation`, rozhodnutie, skutočné prípravy oboch nôh,
+  upratanie a nulový počet nových pokynov na podanie. [Kontrakt pilota](../../docs/SHARED_CONTRACTS.md#opakovaný-pilot).
+
+### Staršia služba `surebet-phase-b-exec.service` – kontrola konfigurácie
 
 1. **Predvolené hodnoty v `surebet-phase-b-exec.service`:** `PHASE_B_LIVE_EXECUTION=0`, `PHASE_B_EXECUTION_MODE=dry-run`, `SUREBET_PHASE_B_ALLOW_DIRECT=0`, `PREFILL_PROXY_FAIL_CLOSED=1`, `PHASE_B_MIN_MEM_AVAILABLE_GIB=9`.
 2. **Konfiguračný súbor hostiteľa:** `EnvironmentFile=/etc/surebet-phase-b/phase-b.env` (`0600 root:root`, predvolene z `phase-b.env.example` tiež `PHASE_B_LIVE_EXECUTION=0`).
@@ -230,7 +263,7 @@ Pre povolenie `--mode=live` musia platiť **všetky 4 faktory súčasne**:
 > Chybu brány prenesie volajúcemu. Pôvodný pevný návratový kód `20` patril staršej službe.
 > Samostatný pilotný broker tento vstupný bod nepoužíva.
 
-### Finančný preflight pilota (L6/L8a, výlučne offline)
+### Finančný preflight mikrorežimu (L6/L8a, výlučne offline)
 
 Pre operátora a vývojárov: súhlas so zberom ani štart socketu neoprávňujú finančný pokus.
 `pilot-broker/financial_preflight.py` nemá vydavateľa súhlasu, povolený pár ani trh.
@@ -256,7 +289,7 @@ Kontrola nevydáva poverenie, neozbrojí ovládač a nebráni ochrannému stornu
 
 ### Okamžité odzbrojenie (DISARM — emergency stop)
 
-Pri pilote vyžaduj trvalý HALT a vypnutie režimov, nezávisle over STOP oboch exec jednotiek
+Pri pilote vyžaduj trvalý HALT a vypnutie režimov, nezávisle over STOP oboch párov jednotiek
 postupom vyššie. Pri možnom podaní zachovaj expozíciu, over obe nohy a neopakuj akciu.
 Tvrdý STOP platí aj pre storno. Pre staršiu službu vykonaj všetky kroky:
 

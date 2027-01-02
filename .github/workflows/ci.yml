@@ -41,6 +41,22 @@ jobs:
         run: |
           cd "$(mktemp -d)"
           python3 -m unittest surebet.execution.tests_ticket_status_bridge
+      - name: Pilot v2 – dispečer, limity, rezervácia a nezávislé potvrdenie
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          PHASE_B_LIVE_EXECUTION: "0"
+        run: |
+          export TMPDIR="$(mktemp -d /tmp/pv2.XXXXXXXX)"
+          cd "$(mktemp -d /tmp/pv2-work.XXXXXXXX)"
+          python3 -m unittest \
+            surebet.inspector.tests_pilot_dispatch_v2 surebet.inspector.tests_pilot_routes \
+            surebet.execution.tests_pilot_entry_v2 surebet.execution.tests_pilot_limits_v2 \
+            surebet.execution.tests_pilot_v2_policy surebet.execution.tests_pilot_authority \
+            surebet.execution.tests_broker_financial surebet.execution.tests_pilot_one_shot \
+            surebet.execution.readers.tests_historical_receipts \
+            surebet.execution.readers.tests_accepted_ticket_reread \
+            surebet.execution.adapters.tests_history_reread formal.verify.test_pilot_v2
       - name: Settlement a analytika súbežne s registrom, exekúciou a nasadením
         shell: bash
         env:
@@ -113,7 +129,7 @@ jobs:
             python3 "$GITHUB_WORKSPACE/deploy/test_systemd_graph.py"
             python3 "$GITHUB_WORKSPACE/deploy/test_browser_launcher.py"
             python3 "$GITHUB_WORKSPACE/deploy/phase-b/test_deploy_phase_b.py"
-            python3 "$GITHUB_WORKSPACE/deploy/phase-b/pilot-broker/test_pilot_broker.py"
+            python3 -m unittest discover -s "$GITHUB_WORKSPACE/deploy/phase-b/pilot-broker" -p 'test_*.py'
           ) &
           safety=$!
           # Samotné `wait` by zahodilo návratové kódy potomkov.

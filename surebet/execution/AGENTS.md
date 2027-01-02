@@ -8,7 +8,8 @@ real-money bets. Root rules in `AGENTS.md` also apply.
 - **LIVE off by default:** `PHASE_B_LIVE_EXECUTION=0` and `live_enabled=0`. `PilotStore` resets `live_enabled` on boot
   (`reset_live_on_boot=True`); a deploy or restart must never arm LIVE. Only the owner enables it.
 - **DRY-RUN never submits.** Its overrides (`allow_unverified_pilot`, diagnostic identity, durable marks) must never
-  reach LIVE, where verified identity and verified settlement are always required.
+  reach LIVE. Legacy requires verified identity and settlement. For `pilot_policy/v2` check identity ≥60%,
+  both native selections and complete market coverage; keep missing rules and postponement warnings advisory.
 - **`SYNOTtip` is Leg 2 only:** no online cancellation. `pilot_contracts.permits_leg()` requires both `EITHER`
   and verified online cancellation for Leg 1. Apply the ceiling to new DRY/LIVE plans, submits and ledger entries;
   preserve idempotent replay, reconciliation, refunds and crash recovery for existing claims.
@@ -37,7 +38,8 @@ real-money bets. Root rules in `AGENTS.md` also apply.
 - **Ownership-verified clearing:** remove a betslip leg only when it is the single leg and proven ours, re-checked
   right before the click. Otherwise leave the slip intact and quarantine the slot. LIVE never accepts a DRY-RUN mark.
 - **Fresh barrier before submit:** re-check HALT, kill switch, policy, reservation, identity, odds and limits.
-  `press_deadline/v1` binds both clocks after SQL/RPC. An unset `APPROVED_STORNO_RESERVE_S` blocks even Leg 1.
+  `press_deadline/v1` binds both clocks after SQL/RPC. Use the fixed 5 s reserve only for v2. An unset
+  `APPROVED_STORNO_RESERVE_S` blocks even Leg 1 on the legacy path.
   Keep partially decided tickets in direction checks; pending credits still count toward financial exposure.
   See the [ticket contract](../../docs/SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 - **Proxy fails closed:** a missing or broken route never falls back silently to `DIRECT`. `DIRECT` is valid only as an
@@ -49,9 +51,13 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   keep generic minimax and legacy replay independent.
 - Settlement: require the exact signed handicap (TIPOS 182: never round). Verified completion must retain warnings
   for unverified retirement, non-start and minimum duration in tennis and table tennis.
-- LIVE requires ordered `settlement_proof/v1` through `pilot_settlement.py`, PLAN and both policy checks.
+- Legacy LIVE requires ordered `settlement_proof/v1` through `pilot_settlement.py`, PLAN and both policy checks.
   Keep broker-local `financial_approval/v1` independent of RPC and WARM. Neither admission nor readiness
   replaces the final veto. Missing evidence must never prevent safe cancellation or reconciliation.
+- V2: broker reads `pilot_authorization/v2` via `pilot_authority.py` on each check. Never expose the DB
+  to `surebet-exec`. Require the same ordered pair across broker, policy, account, session and STOP checks.
+  Only the committed attempt may continue under automatic Guard STOP. Keep emergency STOP effective.
+  Require both independent acceptance proofs; a missing or ambiguous reread latches HALT without retry.
 - Mikrorežim: `pilot_micro.py` viaže plán a náklady na jedinú rezerváciu. Kontroluj disponibilitu
   a čisté centy až po stisk. Zachovaj poradie BetTracker → žurnál → PilotStore, trvalú generáciu
   aj po ACK, celé externé plnenie a OFF. Skutočná autorita a sadzby zostávajú nenastavené.
@@ -110,6 +116,7 @@ python3 "$REPO/formal/verify/run_all.py"
 | Changed | Run |
 |---|---|
 | LIVE policy, submit path | `python3 -m unittest surebet.execution.tests_r45_live surebet.execution.adapters.tests_r36_submit` |
+| Pilot v2 | `python3 -m unittest surebet.execution.tests_pilot_entry_v2 surebet.execution.tests_pilot_limits_v2 surebet.execution.tests_pilot_v2_policy surebet.execution.tests_pilot_authority surebet.inspector.tests_pilot_dispatch_v2 surebet.inspector.tests_pilot_routes surebet.execution.readers.tests_historical_receipts surebet.execution.readers.tests_accepted_ticket_reread surebet.execution.adapters.tests_history_reread formal.verify.test_pilot_v2` |
 | Pilot proof and financial preflight | `python3 -m unittest surebet.execution.tests_settlement_gate surebet.execution.tests_live_settlement surebet.execution.tests_broker_financial surebet.execution.adapters.tests_provider_receipts surebet.execution.tests_press_deadline` and broker discovery below |
 | Execution routes / proxy | `python3 -m unittest surebet.execution.tests_r46_routes` |
 | One adapter | `python3 -m unittest surebet.execution.adapters.tests_<book>` where it exists, plus its `tests_r*` files |

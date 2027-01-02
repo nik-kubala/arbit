@@ -58,7 +58,9 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - **LIVE stays off:** `PHASE_B_LIVE_EXECUTION=0` and `live_enabled=0` on every deploy unless the owner explicitly
   changes them. Never weaken a gate, limit, HALT or kill switch to make a test or deploy pass. Unbound submit
   receipts (including refusals and conflicting intent IDs) require HALT. LIVE requires verified receipt binding on
-  both legs, one delivered press per intent and an approved positive cancellation reserve (currently unset).
+  both legs, one delivered press per intent and a cancellation reserve (5 s in `pilot_policy/v2`, unset in legacy).
+  V2 requires a fresh page balance, independent ticket reread and proven refund support on Leg 1.
+  Keep the [reservation reader](deploy/phase-b/README.md#pilot-v2) isolated from broker profiles and account data.
   Bind both stakes to their selections. Keep the earliest deadline through both clicks and recovery.
   Never treat a missing provider record as a rejection
   (see the execution guide).

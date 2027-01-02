@@ -59,12 +59,15 @@ Základy jednotlivých čitateľov spravuje `ingestion.vectors`.
   podania po páde bez opätovného podania. Broker a pilot vyžadujú pred LIVE overenú
   väzbu dokladu na výber, pokyn a jediný doručený stisk. Po HALT smie pilot prečítať
   históriu pôvodného tiketu. Žurnál pri obnove overí uložený stisk aj podmienky dokladu.
-  `pilot_micro.py` viaže lokálny súhlas brokera a čisté výsledky na jednu rezerváciu.
+  `pilot_micro.py` viaže plán a čisté výsledky na jednu rezerváciu. Mikrorežim má jediný
+  súhlas. [Pilot v2](../deploy/phase-b/README.md#pilot-v2) vydáva povolenie pre každý pokus.
+  Broker overuje aktuálnu rezerváciu a zámer cez `pilot_authority.py` pod účtom `surebet-server`.
+  Čítač odpovedá cez systémový Unix socket. Broker ani jeho prehliadače nedostanú prístup k DB.
   Pri kontrole po páde je poradie zámkov BetTracker → žurnál → PilotStore. Pokus a spotreba
   kvóty sú atómové. Pred ich zápisom pilot uloží do žurnálu dôkaz pre prípad pádu pred PLAN.
   Samotný dôkaz nepovoľuje podanie. Do zosúladenia trvá zákaz. ACK neobnoví kvótu.
-  Broker pred stiskom znova kontroluje zámer, generáciu, STOP, UTC aj monotónny limit. Chýbajúca
-  schválená rezerva blokuje už prvú nohu. Termín storna platí až po potvrdenie
+  Broker pred stiskom znova kontroluje zámer, generáciu, STOP, UTC aj monotónny limit.
+  V2 má rezervu 5 s. Termín storna platí až po potvrdenie
   v prehliadači podľa [kontraktu tiketu](SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 
 Kontrola `check_integration.py --all` prejde fyzické balíky aj zdroje
@@ -433,9 +436,10 @@ Alternatíva s rôznymi stávkovkami musí prejsť vlastným overením. Poradie 
 ## Pilot · história revalidácie PREMATCH
 
 `GET /api/pilot/history?status=DETECTED` zobrazuje detekcie dráhy A. `repeats` počíta
-snímky, `first_at` a `last_at` ohraničujú ich interval. Počas `refreshing` dispečer
-stiahne predchádzajúci dôkaz. Až nový platný dôkaz pre oba výbery umožní vyhodnotiť
-pokus. V `DETECTED` a `SKIP` sa pri rovnakej cene, poradí, smere a konfigurácii za každú
+snímky, `first_at` a `last_at` ohraničujú ich interval. Mikrorežim počas `refreshing`
+stiahne predchádzajúci dôkaz a čaká na nový pre oba výbery. V2 odovzdá aktuálny nález
+priamo dispečerovi. Revalidácia pre Inspector a históriu pokračuje nezávisle.
+V `DETECTED` a `SKIP` sa pri rovnakej cene, poradí, smere a konfigurácii za každú
 nohu zachová najnovšie skutočné potvrdenie. Oneskorená snímka ho neprepíše.
 `AUTO · ENDED` označuje zmenu ceny, `CENSORED` administratívny koniec a `INTERRUPTED`
 prerušenie bez preukázanej zmeny ceny. `DRY_RUN_COMPLETE` a `HEDGED` sa vyhodnocujú
