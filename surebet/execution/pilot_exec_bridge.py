@@ -1683,6 +1683,7 @@ def arb_opp_to_pilot_opportunity(
                 type_id=str(lg.get("type_id") or "").strip(),
                 rules_version=lg.get("rules_version"),
                 native_role=lg.get("native_role"),
+                native_orientation=lg.get("native_orientation", "same") if pilot_v2 else "same",
                 observed_at=obs_at,
             )
         )
@@ -1757,7 +1758,8 @@ def _dispatch_identity(row):
             deepcopy(pilot_settlement.publication_scope(row)),
             deepcopy(pilot_settlement.selection_scope(rv.get("legs"))),
             tuple(tuple(l.get(k) for k in ("bookmaker", "source", "fixture", "market_id", "selection_id",
-                                           "native_role", "outcome", "price", "confirmed_at")) for l in row["legs"]))
+                                           "native_role", "native_orientation", "outcome", "price", "confirmed_at"))
+                        for l in row["legs"]))
 
 
 def _episode_tag(key, since) -> str:

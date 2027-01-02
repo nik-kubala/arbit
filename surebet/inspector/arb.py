@@ -2412,6 +2412,8 @@ class ArbSearch:
                                         confirmed_at=None, revalidation={"status": status})
                             opps.append(view)
                 owners = {o["key"]: (o, _opp_fingerprint(lane.opps[o["key"]])) for o in opps}
+                orientations = {key: tuple(active[0].event.orient.get(f"{leg.bookmaker}:{leg.quote.ref}")
+                                           for leg in active[0].legs) for key, active in scanned.items()}
                 previous = getattr(self, "_pilot_present", {}) if getattr(self, "_pilot_v2", False) is v2 else {}
                 self._pilot_v2 = v2
                 present = self._pilot_present = {
@@ -2466,6 +2468,8 @@ class ArbSearch:
                         active = scanned[key] if lost_feed else lane._active.get(key)
                         snap, identity, deadline, revision = current
                         if (not active or self._worker_stopping or self._current_run_id_locked() != run
+                                or tuple(active[0].event.orient.get(f"{leg.bookmaker}:{leg.quote.ref}")
+                                         for leg in active[0].legs) != orientations[key]
                                 or any(row.get(k) != view.get(k) for k in ("legs", "match_confidence", "profit"))
                                 or any(a.quote.continuity != b.quote.continuity
                                        for a, b in zip(active[0].legs, scanned[key][0].legs, strict=True))
@@ -2507,8 +2511,9 @@ class ArbSearch:
                 opps = [_clone_opp(o) for o in opps]
                 for o in opps:
                     o["stake"] = None
-                    for leg in o["legs"]:
+                    for leg, orientation in zip(o["legs"], orientations[o["key"]], strict=True):
                         leg["stake"] = None
+                        leg["native_orientation"] = orientation
             disp.notify_opportunities(opps, snapshot_seq=seq, is_current=is_current)
         except Exception as exc:  # noqa: BLE001
             log.warning("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)

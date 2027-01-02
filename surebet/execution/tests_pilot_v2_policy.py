@@ -70,6 +70,65 @@ class Evidence(unittest.TestCase):
                        dict(risk_codes=["settlement_scope_mismatch"])):
             self.assertTrue(evidence.risks(build(replace(opp, settlement_proof=dict(opp.settlement_proof, **change)))))
 
+    def test_execution_order_must_reorder_only_the_bound_proof(self):
+        opp = _make_opp(extra={"identity_score": 75})
+        original = deepcopy(opp.settlement_proof)
+        def reverse(value):
+            return evidence.build_plan(value, value.legs[::-1], (200, 100), pilot_v2=True)
+        plan = reverse(opp)
+        self.assertEqual(evidence.risks(plan, quotes=quotes(opp)[::-1]), ())
+        for key in ("pair", "rules_versions", "market_types", "sides"):
+            self.assertEqual(plan["settlement_proof"][key], original[key][::-1])
+        self.assertEqual(opp.settlement_proof, original)
+        # A supplied proof already in execution order contradicts the actual input.
+        bad = replace(opp, settlement_proof=deepcopy(plan["settlement_proof"]))
+        self.assertTrue(evidence.risks(reverse(bad)))
+
+    def test_hockey_overtime_single_and_opposite_regulation_double(self):
+        from ..ingestion.contract import OVERTIME
+        opp = candidate()
+        for side, double in (("home", "X2"), ("away", "1X")):
+            legs = tuple(replace(l, sport="icehockey", outcome=o, native_role=o, semantics=asdict(s))
+                         for l, o, s in zip(opp.legs, (side, double), (
+                             Semantics("winner", 2, scope=OVERTIME), Semantics("double_chance", 3))))
+            row = replace(opp, legs=legs, sport="icehockey", market="crossot_" + side)
+            self.assertEqual(evidence.risks(build(row), quotes=quotes(row)), ())
+            self.assertEqual(evidence.risks(build(replace(row, legs=legs[::-1]))), ())
+            for wrong in (replace(legs[1], outcome="12", native_role="12"),
+                          replace(legs[1], semantics=dict(legs[1].semantics, scope=OVERTIME))):
+                self.assertTrue(evidence.risks(build(replace(row, legs=(legs[0], wrong)))))
+            self.assertTrue(evidence.risks(build(replace(row, market="cross_" + side))))
+            soccer = (replace(legs[0], sport="soccer", semantics=asdict(Semantics("winner", 3))),
+                      replace(legs[1], sport="soccer"))
+            self.assertTrue(evidence.risks(build(replace(row, sport="soccer", legs=soccer))))
+
+    def test_swapped_handicap_and_double_chance_keep_native_sides(self):
+        from .pilot_engine import PilotGate
+        opp = candidate()
+        a, b = opp.legs
+        for market, sides, roles, sems in (
+            ("ah_-1.5", ("home", "away"), ("home", "home"),
+             [Semantics("handicap", 2, unit="goals", line=x) for x in (-1.5, 1.5)]),
+            ("cross_home", ("home", "X2"), ("home", "1X"),
+             [Semantics("winner", 3), Semantics("double_chance", 3)]),
+        ):
+            legs = tuple(replace(l, outcome=o, native_role=r, semantics=asdict(s))
+                         for l, o, r, s in zip((a, replace(b, home=opp.away, away=opp.home)), sides, roles, sems))
+            def gate(row):
+                return PilotGate.evaluate(row, now_ts=T0, dry_run=True, pilot_v2=True,
+                                          allow_unverified_pilot=False, max_stake_eur=25)
+            row = replace(opp, legs=legs, market=market)
+            forged = replace(row, legs=(legs[0], replace(legs[1], native_role=sides[1],
+                             semantics=legs[0].semantics if market.startswith("ah") else legs[1].semantics)))
+            self.assertFalse(gate(forged).allowed)
+            oriented = replace(row, legs=(replace(legs[0], native_orientation="same"),
+                                          replace(legs[1], native_orientation="swapped")))
+            self.assertTrue(gate(oriented).allowed, gate(oriented).blocks)
+            self.assertEqual(evidence.risks(build(oriented), quotes=quotes(oriented)), ())
+            for bad in (dict(native_role=sides[1]), dict(native_orientation="same"),
+                        dict(native_orientation="unknown")):
+                self.assertFalse(gate(replace(oriented, legs=(oriented.legs[0], replace(oriented.legs[1], **bad)))).allowed)
+
     def test_native_scope_and_complete_coverage_across_sports(self):
         opp = candidate()
         def market(sport, key, sides, sems):

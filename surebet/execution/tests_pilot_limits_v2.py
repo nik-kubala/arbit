@@ -43,7 +43,8 @@ MARKET = "totals_2.5"
 def plan_v2(stakes=(1200, 1100), prices=("21/10", "23/10"), **changes):
     legacy = lab_plan(_make_opp().legs, stakes)
     legs = [{**{k: v for k, v in leg.items() if k not in ("period", "unit", "line")}, "native_role": leg["outcome"],
-             "semantics": dict(lab_semantics(), parts=[]), "event_start_at": T0 + 2 * 86400, "price": price}
+             "native_orientation": "same", "semantics": dict(lab_semantics(), parts=[]),
+             "event_start_at": T0 + 2 * 86400, "price": price}
             for leg, price in zip(legacy["legs"], prices)]
     return {**legacy, **dict(schema="pilot_plan/v2", identity_score=75, identity_verified=True,
                              identity_status="verified", identity_valid_until=None, settlement="verified",

@@ -22,7 +22,7 @@ _SEM_FIELDS = {"family", "way", "period", "scope", "unit", "line", "side", "part
 _V2 = "pilot_plan/v2"
 _V2_FIELDS = _PLAN_FIELDS | {"schema", "identity_score", "identity_status", "identity_verified",
                              "identity_valid_until", "settlement", "settlement_completed", "settlement_status"}
-_V2_LEG = {*_NATIVE, "type_id", "rules_version", "native_role", "event_start_at", "semantics",
+_V2_LEG = {*_NATIVE, "type_id", "rules_version", "native_role", "native_orientation", "event_start_at", "semantics",
            "price", "stake_cents"}
 _ADVISORY = {"settlement_proof_missing", "settlement_postponement_different",
              *(code for (_, state), code in EXCEPTION_CODES.items()
@@ -62,13 +62,24 @@ def _covers(sport, market, legs):
     keys, sems = [], []
     for leg in legs:
         sem = _semantics(leg["semantics"])
-        if sem is None or leg["native_role"] != leg["outcome"] or not sem.role_ok(leg["native_role"]):
+        role = leg["native_role"]
+        if sem is None or not sem.role_ok(role) or leg["native_orientation"] not in ("same", "swapped"):
             return False
         key, _ = engine_market(sport, sem)
-        if not key or key != arbitrage.leg_market(market, leg["outcome"]):
+        if not key:
+            return False
+        if leg["native_orientation"] == "swapped":
+            role, key = markets.swapped_outcome(key, role), markets.swapped_key(key)
+        if role != leg["outcome"] or key != arbitrage.leg_market(market, role):
             return False
         keys.append(key)
         sems.append(sem)
+    if market.startswith("crossot_"):
+        # engine_market already requires the overtime winner and regulation
+        # double chance for the same sport. The draw + OT case can pay both.
+        return sport == "icehockey" and any(
+            market == "crossot_" + single and set(sides) == {single, double}
+            for single, double in arbitrage.CROSS_OT)
     if market.startswith(("cross_", "dnb_")):
         expected = {"home": "X2", "away": "1X", "draw": "12"}
         side = market.partition("_")[2]
@@ -145,14 +156,25 @@ def _build_v2(opp, legs, stakes, event):
         if sem.get("parts") == ():
             sem["parts"] = []  # stable across PLAN and RPC JSON round trips
         native.append({**{k: getattr(leg, k) for k in _NATIVE}, "type_id": leg.type_id,
+                       "native_orientation": leg.native_orientation,
                        "native_role": leg.native_role, "rules_version": leg.rules_version,
                        "semantics": sem, "event_start_at": leg.event_start_at, "price": str(price),
                        "stake_cents": stake})
+    proof = opp.settlement_proof
+    if proof is not None and tuple(legs) != opp.legs:
+        original = settlement_gate.SettlementProof.from_wire(proof)
+        ordered = (("pair", "bookmaker"), ("sides", "outcome"), ("market_types", "type_id"),
+                   ("rules_versions", "rules_version"))
+        if any(getattr(original, key) != tuple(getattr(l, field) for l in opp.legs) for key, field in ordered):
+            return None
+        proof = original.to_wire()
+        for key, _ in ordered:
+            proof[key].reverse()
     plan = dict(schema=_V2, sport=opp.sport, competition=opp.competition, market_id=opp.market,
                 identity_score=opp.extra.get("identity_score"), identity_verified=opp.identity_verified,
                 identity_status=opp.identity_status, identity_valid_until=opp.identity_valid_until,
                 settlement=opp.settlement, settlement_completed=opp.settlement_completed,
-                settlement_status=opp.settlement_status, settlement_proof=opp.settlement_proof,
+                settlement_status=opp.settlement_status, settlement_proof=proof,
                 settlement_risk_codes=opp.settlement_risk_codes, settlement_tiers=opp.settlement_tiers,
                 legs=native)
     return None if event_conflict(event, plan) else deepcopy(plan)
@@ -166,7 +188,7 @@ def _quote_matches(plan, leg, quote):
     if sem.get("parts") == ():
         sem["parts"] = []
     return (all(leg[k] == getattr(quote, k) for k in _NATIVE)
-            and all(leg[k] == getattr(quote, k, leg[k]) for k in ("native_role", "type_id", "rules_version"))
+            and all(leg[k] == getattr(quote, k, leg[k]) for k in ("native_role", "native_orientation", "type_id", "rules_version"))
             and _timestamp(quote.event_start_at) and leg["event_start_at"] == quote.event_start_at
             and _semantics(sem) is not None and sem == leg["semantics"]
             and str(parse_price_fraction(quote.price)) == leg["price"])
@@ -264,7 +286,7 @@ def selection_scope(legs):
     return tuple((_native_scope(leg.get("semantics")), {
         k: v for k, v in leg.items() if not isinstance(k, str) or k.startswith("settlement")
         or k in _LEG_ALIASES or k in _NATIVE
-        or k in ("native_role", "type_id", "rules_version", "semantics", "native_competition",
+         or k in ("native_role", "native_orientation", "type_id", "rules_version", "semantics", "native_competition",
                  "league", "sport", "postponement_tier")}) for leg in legs)
 
 
@@ -289,7 +311,7 @@ def _leg_conflict(leg):
 def confirmation_conflict(leg, proof, *, pilot_v2=False):
     """A revalidation may omit market metadata but must never contradict the selection."""
     return (_leg_conflict(proof)
-            or pilot_v2 is True and any(k in proof and proof[k] != leg.get(k) for k in (*_NATIVE, "native_role"))
+            or pilot_v2 is True and any(k in proof and proof[k] != leg.get(k) for k in (*_NATIVE, "native_role", "native_orientation"))
             or any(k in proof and proof[k] != leg.get(k) for k in (
                 "type_id", "rules_version", "native_competition", "league", "sport", "semantics"))
             or ("semantics" in proof and (_semantics if pilot_v2 is True else _native_scope)(proof["semantics"]) is None))

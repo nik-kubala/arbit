@@ -152,7 +152,7 @@ def _opportunity_hash(value):
 _PLAN_FIELDS = {"schema", "sport", "competition", "market_id", "identity_score", "identity_verified", "identity_status",
                 "identity_valid_until", "settlement", "settlement_completed", "settlement_status", "settlement_proof",
                 "settlement_risk_codes", "settlement_tiers", "legs"}
-_LEG_FIELDS = {"bookmaker", "fixture", "market_id", "selection_id", "outcome", "native_role", "type_id",
+_LEG_FIELDS = {"bookmaker", "fixture", "market_id", "selection_id", "outcome", "native_role", "native_orientation", "type_id",
                "rules_version", "stake_cents", "semantics", "event_start_at", "price"}
 _PLAN_PRICE = re.compile(r"[1-9][0-9]{0,11}(?:/[1-9][0-9]{0,11})?")
 

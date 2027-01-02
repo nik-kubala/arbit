@@ -99,6 +99,30 @@ class PilotDispatchV2(unittest.TestCase):
         """A missing rule or stale confirmation must not lose a current Fortuna × Tipos handicap."""
         self._handicap_rehearsal(manual=False)
 
+    def test_scanner_orientation_binds_two_native_home_picks_to_opposite_players(self):
+        from ..execution.pilot_engine import PilotGate
+        from ..execution.pilot_exec_bridge import arb_opp_to_pilot_opportunity
+        now = self.clock()
+        for i, (home, away) in enumerate((("Alfa", "Beta"), ("Beta", "Alfa"))):
+            picks = (contract.Selection("11", home, 2.10, contract.OPEN, "home"),
+                     contract.Selection("12", away, 1.80, contract.OPEN, "away"))
+            market = contract.Market("73", "Winner", picks, "unknown", contract.OPEN,
+                                     contract.Semantics("winner", 2, scope="na"),
+                                     observed_at=now - 3, confirmed_at=now - 3)
+            self.push(i, contract.Fixture(str(50000 + i), f"{home} - {away}", "tennis", now, 300.0, (market,),
+                                          sport="tennis", home=home, away=away, start=now + 400,
+                                          competition="Lab Cup", refs={"sportradar": "999"}))
+        self.search._lane_run(self.lane, self.search._input(), None, self.search.compare.run["id"])
+        (view,), _, current = self.snapshots[-1]
+        self.assertTrue(current(view["key"]))
+        self.assertEqual({(l["outcome"], l["native_role"]) for l in view["legs"]},
+                         {("home", "home"), ("away", "home")})
+        opp = arb_opp_to_pilot_opportunity(view, now_ts=now, pilot_v2=True)
+        gate = PilotGate.evaluate(opp, now_ts=now, dry_run=True, pilot_v2=True,
+                                  allow_unverified_pilot=False, max_stake_eur=25)
+        self.assertTrue(gate.allowed, gate.blocks)
+        self.assertEqual({l.native_orientation for l in opp.legs}, {"same", "swapped"})
+
     def test_scanned_offer_without_ticket_deadline_needs_independent_preparation(self):
         from ..execution.tests_pilot_limits_v2 import ENGINE_T0, PAIR, evidence, tests_broker_financial
         from ..execution.tests_ticket_status_bridge import _fixture_statuses

@@ -1443,7 +1443,7 @@ class PilotGate:
                 and opportunity.home.strip()
                 and opportunity.away.strip()
             ):
-                ok_hdr, _, hdr_err = _teams_compatible_pair(
+                ok_hdr, first_swapped, hdr_err = _teams_compatible_pair(
                     opportunity.home.strip(),
                     opportunity.away.strip(),
                     teams1[0],
@@ -1452,6 +1452,17 @@ class PilotGate:
                     league_left=opportunity.competition,
                     league_right=leg1.league or opportunity.competition,
                 )
+                if pilot_v2 and ok_hdr and ok_teams:
+                    # Check each native order against the canonical header,
+                    # independently of which bookmaker was put first for storno.
+                    ok_second, second_swapped, _ = _teams_compatible_pair(
+                        opportunity.home.strip(), opportunity.away.strip(), *teams2,
+                        sport=sport_norm or "soccer", league_left=opportunity.competition,
+                        league_right=leg2.league or opportunity.competition)
+                    if (not ok_second or (first_swapped != second_swapped) != teams_swapped
+                            or leg1.native_orientation != ("swapped" if first_swapped else "same")
+                            or leg2.native_orientation != ("swapped" if second_swapped else "same")):
+                        blocks.append("identity_ambiguous_orientation")
                 if not ok_hdr and hdr_err:
                     if dry_relaxed and hdr_err == "identity_team_mismatch":
                         live_would_skip.append("identity_team_mismatch")

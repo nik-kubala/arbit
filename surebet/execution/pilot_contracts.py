@@ -1558,6 +1558,7 @@ class PilotLegInput:
     extra: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
     rules_version: str | None = None
     native_role: str | None = None
+    native_orientation: str = "same"
 
 
 @dataclass(frozen=True)

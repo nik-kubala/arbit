@@ -1254,7 +1254,7 @@ def _suite_v2_4_grant_broker(sa: _StatsAdapter) -> None:
         legacy = lab_plan(_make_opp().legs, stakes)
         legs = [
             {**{k: v for k, v in leg.items() if k not in ("period", "unit", "line")},
-             "native_role": leg["outcome"], "semantics": dict(lab_semantics(), parts=[]),
+             "native_role": leg["outcome"], "native_orientation": "same", "semantics": dict(lab_semantics(), parts=[]),
              "event_start_at": t0 + 2 * 86400, "price": price}
             for leg, price in zip(legacy["legs"], prices)
         ]
@@ -1600,7 +1600,7 @@ def _suite_v2_5_repeatable_ledger(sa: _StatsAdapter) -> None:
         legacy = lab_plan(_make_opp().legs, stakes)
         legs = [
             {**{k: v for k, v in leg.items() if k not in ("period", "unit", "line")},
-             "native_role": leg["outcome"], "semantics": dict(lab_semantics(), parts=[]),
+             "native_role": leg["outcome"], "native_orientation": "same", "semantics": dict(lab_semantics(), parts=[]),
              "event_start_at": t0 + 2 * 86400, "price": price}
             for leg, price in zip(legacy["legs"], prices)
         ]

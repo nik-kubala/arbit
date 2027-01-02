@@ -24,6 +24,10 @@
   zníži túto rezervu o zaúčtovaný poplatok. Po úplnom vyrovnaní rozhoduje skutočný výsledok.
 - `pilot_plan/v2`: dve rôzne kancelárie, zhodný šport a trh, úplné pokrytie, natívne výbery,
   presné ceny ako `str(Fraction)` a celé eurá. Identita ≥60 %, rozdiel štartov ≤900 s.
+  Každá noha nesie `native_orientation` (`same` alebo `swapped`) voči spoločnému zápasu.
+  Pri otočení prelož natívnu rolu aj kľúč trhu vrátane znamienka handicapu. `crossot_` kryje
+  hokejového víťaza vrátane predĺženia opačným dvojtipom v riadnom čase. Dôkaz pravidiel
+  musí sedieť s pôvodnými nohami ešte pred ich zoradením podľa storna.
   Chýbajúce overenie pravidiel a rozdiel pri odklade sú varovania. Konflikt identity, trhu
   alebo protichodný dôkaz blokuje. Nečaká sa na revalidáciu, vek kurzu skenera a odstup
   15 s pred začiatkom sa neuplatnia. Platí začiatok zápasu a prípadný koniec platnosti identity.
