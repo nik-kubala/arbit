@@ -44,6 +44,27 @@ def _loopback_host(value: str) -> bool:
     return value in ("127.0.0.1", "localhost", "::1")
 
 
+def _arb_search_running(arb) -> bool:
+    """Lock-free, zero-I/O fail-closed probe of the real ArbSearch worker."""
+    if arb is None or getattr(arb, "running", False) is not True:
+        return False
+    if getattr(arb, "_worker_stopping", False) is True:
+        return False
+    thread = getattr(arb, "_thread", None)
+    if thread is not None and not thread.is_alive():
+        return False
+    if isinstance(arb, ArbSearch) and (thread is None or not thread.is_alive()):
+        return False
+    ram_blocked = getattr(arb, "_archive_ram_blocked", None)
+    if callable(ram_blocked):
+        try:
+            if ram_blocked():
+                return False
+        except Exception:
+            return False
+    return True
+
+
 def _setup_bettracker(args, routes, operator_origin, host, log, arb):
     """Nepovinný BetTracker v2 (§11/§13). Vracia (coordinator | None, enabled).
 
@@ -294,6 +315,7 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
                 dispatcher is not None and arb is not None
                 and arb.pilot_dispatcher is dispatcher and dispatcher.is_running()
             ),
+            search_running=lambda: _arb_search_running(arb),
         )
         if session_keeper is not None:
             session_keeper.start()
