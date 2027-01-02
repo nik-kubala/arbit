@@ -27,6 +27,7 @@ import {
   deriveWarmPoolDisplay,
   normalizeLatencyWaterfall,
   derivePilotMode,
+  deriveAutomationNotice,
   normalizeSessionEntry,
   deriveSessionResilienceDisplay,
   buildKeepaliveFeedback,
@@ -3384,3 +3385,161 @@ describe("R34c: attempt outcome categories, filters and summary metrics", () => 
   }));
 });
 import { readFileSync } from "node:fs";
+
+describe("deriveAutomationNotice — skutočná pripravenosť automatiky (fail-closed)", () => {
+  const baseAutomation = {
+    dispatcher_running: false, exec_available: false, broker_halted: false,
+    ready: false, state: "off", reason: "mode_off", label_sk: "Automatika vypnutá",
+  };
+  const statusWith = (overrides = {}, automation = {}) => ({
+    mode: "off", halted: false, dry_run: false, live_enabled: false,
+    automation: { ...baseAutomation, ...automation },
+    ...overrides,
+  });
+
+  it("chýbajúci blok automation hlási neoverený stav (fail closed)", () => {
+    for (const bad of [null, undefined, {}, { mode: "dry_run", dry_run: true }, { automation: "x" }, { automation: [] }]) {
+      const n = deriveAutomationNotice(bad);
+      assert.equal(n.code, "unknown");
+      assert.equal(n.tone, "warn");
+      assert.match(n.textSk, /nie je overený/);
+      assert.doesNotMatch(n.textSk, /beží|pripravený/);
+    }
+  });
+
+  it("HALT má prednosť a nikdy neukáže úspešný beh", () => {
+    const n = deriveAutomationNotice(statusWith(
+      { mode: "halted", halted: true },
+      { state: "halted", reason: "halted", ready: true, dispatcher_running: true, exec_available: true },
+    ));
+    assert.equal(n.code, "halted");
+    assert.equal(n.tone, "bad");
+    assert.match(n.textSk, /zastavená chybou/);
+    assert.doesNotMatch(n.textSk, /pripravený|beží/);
+  });
+
+  it("vypnutý režim bez uloženého dry_run", () => {
+    const n = deriveAutomationNotice(statusWith());
+    assert.equal(n.code, "off");
+    assert.equal(n.tone, "dim");
+    assert.equal(n.textSk, "Automatika je vypnutá.");
+  });
+
+  it("uložený DRY-RUN bez bežiaceho dispatchera nie je pripravená automatika", () => {
+    const n = deriveAutomationNotice(statusWith(
+      { mode: "dry_run", dry_run: true },
+      { state: "saved_not_running", reason: "dispatcher_not_running" },
+    ));
+    assert.equal(n.code, "saved_not_running");
+    assert.equal(n.tone, "warn");
+    assert.equal(n.textSk, "DRY-RUN je iba uložený — automatika nebeží.");
+  });
+
+  it("nedostupný exec alebo nebežiaci dispatcher nikdy nie je úspešný beh", () => {
+    for (const automation of [
+      { state: "saved_not_running", reason: "exec_unavailable", dispatcher_running: true, exec_available: false },
+      { state: "saved_not_running", reason: "dispatcher_not_running", dispatcher_running: false, exec_available: true },
+    ]) {
+      const n = deriveAutomationNotice(statusWith({ mode: "dry_run", dry_run: true }, automation));
+      assert.equal(n.code, "saved_not_running");
+      assert.doesNotMatch(n.textSk, /pripravený|automatika beží/);
+      assert.match(n.textSk, /nebeží/);
+    }
+  });
+
+  it("broker štartuje s halted=True: dočasné čakanie na pripojenie, nie HALT", () => {
+    const n = deriveAutomationNotice(statusWith(
+      { mode: "dry_run", dry_run: true },
+      { state: "connecting", reason: "broker_sync_pending", dispatcher_running: true, exec_available: true, broker_halted: true },
+    ));
+    assert.equal(n.code, "connecting");
+    assert.equal(n.tone, "warn");
+    assert.equal(n.textSk, "Čaká sa na pripojenie exekúcie…");
+    assert.doesNotMatch(n.textSk, /zastaven|HALT|nebeží|pripravený/);
+  });
+
+  it("connecting sa neaktivuje pri vypnutom režime ani pri nedostupnom exec", () => {
+    const offMode = deriveAutomationNotice(statusWith(
+      { mode: "off" },
+      { state: "connecting", dispatcher_running: true, exec_available: true, broker_halted: true },
+    ));
+    assert.equal(offMode.code, "off");
+    const noExec = deriveAutomationNotice(statusWith(
+      { mode: "dry_run", dry_run: true },
+      { state: "connecting", dispatcher_running: true, exec_available: false, broker_halted: true },
+    ));
+    assert.equal(noExec.code, "saved_not_running");
+    assert.match(noExec.textSk, /nebeží/);
+  });
+
+  it("skutočný pilot HALT má prednosť pred broker connecting", () => {
+    const n = deriveAutomationNotice(statusWith(
+      { mode: "dry_run", dry_run: true, halted: true },
+      { state: "connecting", dispatcher_running: true, exec_available: true, broker_halted: true },
+    ));
+    assert.equal(n.code, "halted");
+    assert.equal(n.tone, "bad");
+  });
+
+  it("pripravený DRY-RUN iba pri plnej zhode; klamný backend sa neprejaví ako úspech", () => {
+    const readyAutomation = {
+      state: "ready", reason: null, ready: true,
+      dispatcher_running: true, exec_available: true, broker_halted: false,
+    };
+    const n = deriveAutomationNotice(statusWith({ mode: "dry_run", dry_run: true }, readyAutomation));
+    assert.equal(n.code, "ready");
+    assert.equal(n.tone, "ok");
+    assert.equal(n.textSk, "DRY-RUN pripravený — automatika beží.");
+    for (const lie of [
+      { ...readyAutomation, dispatcher_running: false },
+      { ...readyAutomation, exec_available: false },
+      { ...readyAutomation, ready: false },
+      { ...readyAutomation, state: "saved_not_running" },
+      { ...readyAutomation, broker_halted: true }, // broker čaká na sync → connecting, nie ready
+    ]) {
+      const lying = deriveAutomationNotice(statusWith({ mode: "dry_run", dry_run: true }, lie));
+      assert.notEqual(lying.code, "ready");
+      assert.doesNotMatch(lying.textSk, /pripravený — automatika beží/);
+    }
+    const inconsistent = deriveAutomationNotice(statusWith({ mode: "off", dry_run: true }, readyAutomation));
+    assert.notEqual(inconsistent.code, "ready");
+  });
+
+  it("LIVE sa nikdy neukáže ako úspešný beh pri blokádach", () => {
+    const saved = deriveAutomationNotice(statusWith(
+      { mode: "live", live_enabled: true },
+      { state: "saved_not_running", reason: "live_blocked", dispatcher_running: true, exec_available: true },
+    ));
+    assert.equal(saved.code, "saved_not_running");
+    assert.equal(saved.textSk, "LIVE je iba uložený — automatika nebeží.");
+    const ready = deriveAutomationNotice(statusWith(
+      { mode: "live", live_enabled: true },
+      { state: "ready", reason: null, ready: true, dispatcher_running: true, exec_available: true },
+    ));
+    assert.equal(ready.code, "ready");
+    assert.equal(ready.textSk, "LIVE pripravený — automatika beží.");
+  });
+
+  it("výstup neechuje ľubovoľné reťazce zo statusu (žiadne logy/citlivé dáta)", () => {
+    const n = deriveAutomationNotice(statusWith(
+      { mode: "dry_run", dry_run: true, halted_reason: "SEKRET-token-123" },
+      { state: "saved_not_running", reason: "dispatcher_not_running", label_sk: "SEKRET-label" },
+    ));
+    assert.doesNotMatch(n.textSk, /SEKRET/);
+    assert.equal(n.textSk, "DRY-RUN je iba uložený — automatika nebeží.");
+  });
+
+  it("normalizePilotStatus prenáša automation notice do modelu", () => {
+    const st = normalizePilotStatus(statusWith(
+      { mode: "dry_run", dry_run: true },
+      { state: "saved_not_running", reason: "dispatcher_not_running" },
+    ));
+    assert.equal(st.automation.code, "saved_not_running");
+    assert.match(st.automation.textSk, /iba uložený/);
+    const connecting = normalizePilotStatus(statusWith(
+      { mode: "dry_run", dry_run: true },
+      { state: "connecting", reason: "broker_sync_pending", dispatcher_running: true, exec_available: true, broker_halted: true },
+    ));
+    assert.equal(connecting.automation.code, "connecting");
+  });
+});

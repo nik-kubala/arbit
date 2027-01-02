@@ -4238,6 +4238,310 @@ class PilotRoutesTest(unittest.TestCase):
                 bridge.check_responses[book] = {**good, **change}
                 self._assert_check_cash(routes, store, book, logged_in=logged_in)
 
+    def _automation_routes(self, root: Path, service, *, exec_client=None, dispatcher_running=None, clock=None):
+        """Fresh RouteRegistry per call: the exec-health cache is closure state (4 s TTL)."""
+        auth_file = root / "owner.sha256"
+        _write_auth(auth_file)
+        routes = RouteRegistry()
+        register_pilot_routes(
+            routes, service, ORIGIN, auth_file,
+            exec_client=exec_client, dispatcher_running=dispatcher_running,
+            clock=clock or (lambda: 1797424230.0),
+        )
+        return routes
+
+    def _get_automation(self, routes) -> dict:
+        with _running_server(routes) as port:
+            st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+            self.assertEqual(st, 200, raw)
+            body = json.loads(raw)
+        self.assertIn("automation", body)
+        return body
+
+    def test_status_automation_saved_dry_run_is_not_a_running_automation(self):
+        """A persisted dry_run flag must never be presented as a prepared automation."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            _auth, store, wrapper, _bridge, _audit_dir, routes = self._make_stack(root, clock=lambda: now)
+            with _running_server(routes) as port:
+                # Mode off: nothing saved, nothing running.
+                body = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])
+                auto = body["automation"]
+                self.assertEqual(body["mode"], "off")
+                self.assertEqual(auto["state"], "off")
+                self.assertEqual(auto["reason"], "mode_off")
+                self.assertFalse(auto["ready"] or auto["dispatcher_running"] or auto["exec_available"])
+                self.assertEqual(auto["label_sk"], "Automatika vypnutá")
+
+                # Save dry_run via the real config endpoint: still no exec client
+                # and no dispatcher callback, so the UI must not show success.
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"mode": "dry_run"}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                status = json.loads(raw)["status"]
+                self.assertTrue(status["dry_run"])
+                self.assertEqual(status["mode"], "dry_run")
+                auto = status["automation"]
+                self.assertEqual(auto["state"], "saved_not_running")
+                self.assertEqual(auto["reason"], "dispatcher_not_running")
+                self.assertFalse(auto["ready"])
+                self.assertFalse(auto["dispatcher_running"])
+                self.assertFalse(auto["exec_available"])
+                self.assertIn("DRY-RUN", auto["label_sk"])
+                self.assertIn("uložený", auto["label_sk"])
+                self.assertIn("nebeží", auto["label_sk"])
+
+                # GET status agrees with the POST response.
+                auto = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])["automation"]
+                self.assertEqual(auto["state"], "saved_not_running")
+                self.assertFalse(auto["ready"])
+            self.assertTrue(store.get_config().dry_run)
+
+    def test_status_automation_ready_only_with_dispatcher_and_healthy_exec(self):
+        """Ready requires: callback returning True AND configured, healthy exec broker."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            store = PilotStore(
+                root / "pilot_dir" / "pilot.sqlite3",
+                reset_live_on_boot=True,
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+                clock=lambda: now,
+            )
+            self.addCleanup(store.close)
+            store.update_config({"mode": "dry_run"})
+            service = _RevokingPilotServiceWrapper(store)
+            health_reply = {"ok": True, "exec_broker_live_allowed": False, "warm_pool": None}
+
+            def health(**_kwargs):
+                if isinstance(health_reply["ok"], Exception):
+                    raise health_reply["ok"]
+                return dict(health_reply)
+
+            client = SimpleNamespace(health=health)
+
+            def automation_for(dispatcher_running):
+                routes = self._automation_routes(root, service, exec_client=client,
+                                                 dispatcher_running=dispatcher_running, clock=lambda: now)
+                return self._get_automation(routes)["automation"]
+
+            # No callback wired -> fail closed even with a healthy exec broker.
+            auto = automation_for(None)
+            self.assertFalse(auto["dispatcher_running"])
+            self.assertTrue(auto["exec_available"])
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "dispatcher_not_running"))
+            self.assertFalse(auto["ready"])
+
+            # Explicit False, an exception and a truthy non-True result all fail closed.
+            for bad_callback in (lambda: False, lambda: 1, lambda: "yes"):
+                with self.subTest(callback=bad_callback):
+                    auto = automation_for(bad_callback)
+                    self.assertFalse(auto["dispatcher_running"])
+                    self.assertFalse(auto["ready"])
+                    self.assertEqual(auto["reason"], "dispatcher_not_running")
+
+            def boom():
+                raise RuntimeError("dispatcher probe failed")
+
+            auto = automation_for(boom)
+            self.assertFalse(auto["dispatcher_running"])
+            self.assertFalse(auto["ready"])
+            self.assertEqual(auto["reason"], "dispatcher_not_running")
+
+            # Dispatcher running + healthy exec + saved dry_run -> genuinely ready.
+            auto = automation_for(lambda: True)
+            self.assertTrue(auto["dispatcher_running"])
+            self.assertTrue(auto["exec_available"])
+            self.assertEqual((auto["state"], auto["reason"]), ("ready", None))
+            self.assertTrue(auto["ready"])
+            self.assertEqual(auto["label_sk"], "DRY-RUN pripravený")
+
+            # Exec broker reports not ok -> never a successful run.
+            health_reply["ok"] = False
+            auto = automation_for(lambda: True)
+            self.assertTrue(auto["dispatcher_running"])
+            self.assertFalse(auto["exec_available"])
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "exec_unavailable"))
+            self.assertFalse(auto["ready"])
+
+            # Exec health probe raising -> fail closed as unavailable.
+            health_reply["ok"] = RuntimeError("broker down")
+            auto = automation_for(lambda: True)
+            self.assertFalse(auto["exec_available"])
+            self.assertEqual(auto["reason"], "exec_unavailable")
+            self.assertFalse(auto["ready"])
+
+            # HALT wins over everything: never ready, never a successful run.
+            health_reply["ok"] = True
+            store.latch_halt(code="OPERATOR_EMERGENCY_STOP", reason="test stop")
+            routes = self._automation_routes(root, service, exec_client=client,
+                                             dispatcher_running=lambda: True, clock=lambda: now)
+            body = self._get_automation(routes)
+            self.assertEqual(body["mode"], "halted")
+            self.assertTrue(body["halted"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("halted", "halted"))
+            self.assertFalse(auto["ready"])
+            self.assertEqual(auto["label_sk"], "Automatika zastavená chybou")
+
+    def test_status_automation_live_never_shows_success_with_blockers(self):
+        """LIVE readiness additionally needs the broker live allowance and clear live gates."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            auth_file = root / "owner.sha256"
+            _write_auth(auth_file)
+
+            def live_service(logged_in: bool):
+                sessions = {
+                    bk: ({"status": "logged_in", "logged_in": True, "last_checked_at": now}
+                         if logged_in else {"status": "logged_out", "logged_in": False})
+                    for bk in ("FortunaSK", "NikeSK")
+                }
+                raw = {
+                    "now": now, "mode": "live", "live_enabled": True, "dry_run": False,
+                    "master_env_live_allowed": True, "halted": False, "sessions": sessions,
+                }
+                return SimpleNamespace(get_status=lambda: dict(raw))
+
+            def live_automation(service, *, live_allowed, dispatcher_running=lambda: True):
+                client = SimpleNamespace(
+                    health=lambda **_kw: {"ok": True, "exec_broker_live_allowed": live_allowed, "warm_pool": None}
+                )
+                routes = self._automation_routes(root, service, exec_client=client,
+                                                 dispatcher_running=dispatcher_running, clock=lambda: now)
+                return self._get_automation(routes)
+
+            # Live saved, dispatcher running, exec healthy, but sessions logged out
+            # -> live blockers exist, so no successful run may be shown.
+            body = live_automation(live_service(logged_in=False), live_allowed=True)
+            self.assertEqual(body["mode"], "live")
+            self.assertFalse(body["can_enable_live"])
+            auto = body["automation"]
+            self.assertTrue(auto["dispatcher_running"])
+            self.assertTrue(auto["exec_available"])
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "live_blocked"))
+            self.assertFalse(auto["ready"])
+            self.assertIn("LIVE", auto["label_sk"])
+            self.assertIn("nebeží", auto["label_sk"])
+
+            # Broker forbids live even with clear gates -> still not ready.
+            body = live_automation(live_service(logged_in=True), live_allowed=False)
+            self.assertFalse(body["can_enable_live"])
+            self.assertIn("exec_broker_live_disabled", body["enable_live_blockers"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "live_blocked"))
+            self.assertFalse(auto["ready"])
+
+            # All conditions met: clear gates, broker live allowance, dispatcher running.
+            body = live_automation(live_service(logged_in=True), live_allowed=True)
+            self.assertTrue(body["can_enable_live"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("ready", None))
+            self.assertTrue(auto["ready"])
+            self.assertEqual(auto["label_sk"], "LIVE pripravený")
+
+            # ...but a not-running dispatcher still fails closed for live.
+            body = live_automation(live_service(logged_in=True), live_allowed=True,
+                                   dispatcher_running=lambda: False)
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "dispatcher_not_running"))
+            self.assertFalse(auto["ready"])
+
+    def test_status_automation_broker_startup_halt_is_connecting_not_pilot_halt(self):
+        """health.halted=True from a booting broker = temporary connection wait.
+
+        The broker starts with halted=True until its first PilotStore sync; the
+        status must show a distinct 'connecting' state, must NOT present it as a
+        pilot HALT and must never write any halt into the PilotStore DB.
+        """
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            store = PilotStore(
+                root / "pilot_dir" / "pilot.sqlite3",
+                reset_live_on_boot=True,
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+                clock=lambda: now,
+            )
+            self.addCleanup(store.close)
+            store.update_config({"mode": "dry_run"})
+            service = _RevokingPilotServiceWrapper(store)
+            health_reply = {"ok": True, "halted": True, "exec_broker_live_allowed": False, "warm_pool": None}
+
+            def health(**_kwargs):
+                return dict(health_reply)
+
+            client = SimpleNamespace(health=health)
+
+            def status_with_current_health():
+                routes = self._automation_routes(root, service, exec_client=client,
+                                                 dispatcher_running=lambda: True, clock=lambda: now)
+                return self._get_automation(routes)
+
+            # 1) Broker booted halted, store NOT halted: temporary 'connecting',
+            #    not a pilot HALT, not a successful run.
+            body = status_with_current_health()
+            self.assertFalse(body["halted"])
+            self.assertEqual(body["mode"], "dry_run")
+            self.assertTrue(body["exec_broker_halted"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("connecting", "broker_sync_pending"))
+            self.assertFalse(auto["ready"])
+            self.assertTrue(auto["broker_halted"])
+            self.assertTrue(auto["exec_available"])
+            self.assertEqual(auto["label_sk"], "Čaká sa na pripojenie exekúcie")
+            # No false HALT may be created in the DB by reading the status.
+            self.assertFalse(store.get_config().halted)
+            self.assertFalse(store.build_status()["halted"])
+            self.assertTrue(store.get_config().dry_run)
+
+            # 2) After the store sync reaches the broker (halted=False), the same
+            #    setup becomes genuinely ready.
+            health_reply["halted"] = False
+            body = status_with_current_health()
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("ready", None))
+            self.assertTrue(auto["ready"])
+            self.assertFalse(auto["broker_halted"])
+            self.assertFalse(body["exec_broker_halted"])
+
+            # 3) A real pilot HALT always wins over the broker flag.
+            health_reply["halted"] = True
+            store.latch_halt(code="OPERATOR_EMERGENCY_STOP", reason="test stop")
+            body = status_with_current_health()
+            self.assertTrue(body["halted"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("halted", "halted"))
+            self.assertFalse(auto["ready"])
+            self.assertEqual(auto["label_sk"], "Automatika zastavená chybou")
+
+            # 4) Broker unreachable (ok=False): fail closed as unavailable,
+            #    never as 'connecting' and never as a pilot HALT.
+            store.update_config({"acknowledge_halt": True, "acknowledge_reason": "test"})
+            store.update_config({"mode": "dry_run"})
+            health_reply["ok"] = False
+            body = status_with_current_health()
+            self.assertFalse(body["halted"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "exec_unavailable"))
+            self.assertFalse(auto["ready"])
+            self.assertFalse(store.get_config().halted)
+
+            # 5) Mode off: the broker startup halt is irrelevant, state stays 'off'.
+            health_reply["ok"] = True
+            health_reply["halted"] = True
+            store.update_config({"mode": "off"})
+            body = status_with_current_health()
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("off", "mode_off"))
+            self.assertFalse(auto["ready"])
+            self.assertFalse(store.get_config().halted)
+
 
 def run() -> None:
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PilotRoutesTest)

@@ -2192,10 +2192,18 @@ def register_pilot_routes(
     audit_root: str | os.PathLike[str] | None = None,
     telegram_notifier: Any = None,
     exec_client: Any = None,
+    dispatcher_running: Callable[[], bool] | None = None,
     session_max_age_sec: float = DEFAULT_SESSION_CHECK_MAX_AGE_SEC,
     clock: Callable[[], float] = time.time,
 ) -> None:
-    """Register all `/api/pilot/*` authenticated endpoints on `RouteRegistry`."""
+    """Register all `/api/pilot/*` authenticated endpoints on `RouteRegistry`.
+
+    `dispatcher_running` is an optional fail-closed probe wired by the caller
+    (``__main__``): it must return ``True`` only while the automatic arb
+    dispatcher thread actually runs. Missing callback, non-``True`` result or
+    an exception never count as running, so the status UI cannot show a
+    successful automation run that is not really happening.
+    """
     if pilot_service is None:
         raise ValueError("pilot_service je povinný")
     origin = validate_operator_origin(operator_origin)
@@ -2272,6 +2280,11 @@ def register_pilot_routes(
                 snap = {
                     "ok": bool(res.get("ok")),
                     "exec_broker_live_allowed": bool(res.get("exec_broker_live_allowed")),
+                    # Broker starts with halted=True until a PilotStore sync
+                    # (warm_sync with halted=False and a newer halted_read_at)
+                    # arrives. This is a transient connection wait, NOT a pilot
+                    # HALT; it is only surfaced in the status, never written back.
+                    "halted": bool(res.get("halted")),
                     "warm_pool": res.get("warm_pool") if isinstance(res.get("warm_pool"), Mapping) else None,
                 }
                 exec_health_cache["ts"] = now_m
@@ -2279,10 +2292,20 @@ def register_pilot_routes(
                 return snap
         except Exception:
             pass
-        snap = {"ok": False, "exec_broker_live_allowed": False, "warm_pool": None}
+        snap = {"ok": False, "exec_broker_live_allowed": False, "halted": False, "warm_pool": None}
         exec_health_cache["ts"] = now_m
         exec_health_cache["data"] = snap
         return snap
+
+    def _dispatcher_running_safe() -> bool:
+        # Fail closed: no callback, a non-True result or any exception means
+        # the automatic dispatcher is NOT running. Never assume functionality.
+        if dispatcher_running is None:
+            return False
+        try:
+            return dispatcher_running() is True
+        except Exception:
+            return False
 
     def _sync_warm_pool_async(
         status_dict: Mapping[str, Any],
@@ -2465,6 +2488,63 @@ def register_pilot_routes(
                 return None
         return None
 
+    def _automation_status(status: Mapping[str, Any]) -> dict[str, Any]:
+        """Real readiness of the automatic dispatcher, fail closed.
+
+        Distinguishes a merely SAVED mode (``dry_run``/``live`` persisted in
+        config) from automation that is actually prepared to run. Reuses the
+        exec-broker health already fetched for this status (no extra I/O) and
+        honors HALT and the effective mode. Missing exec client, unavailable
+        broker or a not-running dispatcher never report success.
+
+        ``health.halted=True`` from a reachable broker while the PilotStore is
+        NOT halted means the broker started halted and is still waiting for its
+        first store sync — a temporary connection wait ("connecting"), never a
+        pilot HALT. This read-only status path never writes anything to the DB.
+        """
+        disp_running = _dispatcher_running_safe()
+        exec_available = bool(status.get("exec_broker_configured")) and bool(status.get("exec_broker_ok"))
+        broker_halted = bool(status.get("exec_broker_halted"))
+        mode = _enum_str(status.get("mode")).strip().lower()
+        halted = bool(status.get("halted"))
+        if halted or mode == "halted":
+            state, reason, label = "halted", "halted", "Automatika zastavená chybou"
+        elif mode not in ("dry_run", "live"):
+            state, reason, label = "off", "mode_off", "Automatika vypnutá"
+        elif exec_available and broker_halted:
+            # Reachable broker that has not yet been synced from the PilotStore
+            # (it boots with halted=True). Temporary wait for connection — do not
+            # confuse it with a pilot HALT and never persist it.
+            state, reason, label = "connecting", "broker_sync_pending", "Čaká sa na pripojenie exekúcie"
+        else:
+            ready = disp_running and exec_available
+            if mode == "live":
+                # LIVE success additionally needs the broker's live allowance
+                # and a clear live gate; otherwise never show a successful run.
+                ready = ready and bool(status.get("exec_broker_live_allowed")) and bool(status.get("can_enable_live"))
+            if ready:
+                state, reason = "ready", None
+                label = "DRY-RUN pripravený" if mode == "dry_run" else "LIVE pripravený"
+            else:
+                state = "saved_not_running"
+                if not disp_running:
+                    reason = "dispatcher_not_running"
+                elif not exec_available:
+                    reason = "exec_unavailable"
+                else:
+                    reason = "live_blocked"
+                saved = "DRY-RUN" if mode == "dry_run" else "LIVE"
+                label = f"{saved} iba uložený — automatika nebeží"
+        return {
+            "dispatcher_running": disp_running,
+            "exec_available": exec_available,
+            "broker_halted": broker_halted,
+            "ready": state == "ready",
+            "state": state,
+            "reason": reason,
+            "label_sk": label,
+        }
+
     def _format_status(raw: Mapping[str, Any]) -> dict[str, Any]:
         store = getattr(pilot_service, 'store', None)
         policy = None
@@ -2531,6 +2611,9 @@ def register_pilot_routes(
             status["exec_broker_configured"] = True
             status["exec_broker_ok"] = bool(eb_health.get("ok"))
             status["exec_broker_live_allowed"] = bool(eb_health.get("exec_broker_live_allowed"))
+            # Broker-side halt flag (boots halted until the first PilotStore sync).
+            # Read-only surface for the UI; never latched into the PilotStore here.
+            status["exec_broker_halted"] = bool(eb_health.get("halted"))
             raw_wp = eb_health.get("warm_pool") if isinstance(eb_health.get("warm_pool"), Mapping) else None
             broker_reason = str(raw_wp.get("reason") or "").strip() if isinstance(raw_wp, Mapping) else ""
             if not status["exec_broker_ok"]:
@@ -2557,12 +2640,14 @@ def register_pilot_routes(
                 status["can_enable_live"] = False
         else:
             status["exec_broker_configured"] = False
+            status["exec_broker_halted"] = False
             if desired_warm:
                 status["warm_pool"] = normalize_warm_pool(
                     None,
                     desired_warm=False,
                     reason="exec_broker_not_configured",
                 )
+        status["automation"] = _automation_status(status)
         return status
 
     def _store_session_state(bookmaker: str, snapshot: Mapping[str, Any], *, owner: str | None = None,

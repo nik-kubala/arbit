@@ -883,6 +883,51 @@ export function derivePilotMode(raw) {
   };
 }
 
+// Skutočná pripravenosť automatiky nad surovým status envelope. Fail-closed:
+// odlišuje iba ULOŽENÝ režim (dry_run/live v konfigurácii) od skutočne bežiacej
+// automatiky; chýbajúci exec klient, nedostupný broker alebo nebežiaci
+// dispatcher nikdy neukážu úspešný beh. health.halted=True z práve naštartovaného
+// brokera (čaká na prvú synchronizáciu z PilotStore) je dočasné „connecting“,
+// NIE HALT pilota. Výstup sú iba fixné krátke slovenské texty — žiadne echo
+// ľubovoľných reťazcov zo statusu (žiadne logy ani citlivé údaje).
+export function deriveAutomationNotice(raw) {
+  const data = raw && typeof raw === "object" ? raw : {};
+  const a = data.automation && typeof data.automation === "object" && !Array.isArray(data.automation)
+    ? data.automation
+    : null;
+  const mode = String(data.mode || "").trim().toLowerCase();
+  if (!a) {
+    return { code: "unknown", tone: "warn", textSk: "Stav automatiky nie je overený." };
+  }
+  if (data.halted === true || mode === "halted" || a.state === "halted") {
+    return { code: "halted", tone: "bad", textSk: "Automatika je zastavená chybou." };
+  }
+  const drySaved = (mode === "dry_run" || mode === "dry-run") && data.dry_run === true && data.live_enabled !== true;
+  const liveSaved = mode === "live" && data.live_enabled === true;
+  const modeActive = drySaved || liveSaved;
+  const dispatcherRunning = a.dispatcher_running === true;
+  const execAvailable = a.exec_available === true;
+  const brokerHalted = a.broker_halted === true;
+  if (modeActive && execAvailable && brokerHalted) {
+    // Broker beží, ale ešte nebol zosynchronizovaný z PilotStore — dočasné
+    // čakanie na pripojenie, nie chyba a nie HALT.
+    return { code: "connecting", tone: "warn", textSk: "Čaká sa na pripojenie exekúcie…" };
+  }
+  const ready = a.ready === true && a.state === "ready" && dispatcherRunning && execAvailable && modeActive;
+  if (ready) {
+    return liveSaved
+      ? { code: "ready", tone: "ok", textSk: "LIVE pripravený — automatika beží." }
+      : { code: "ready", tone: "ok", textSk: "DRY-RUN pripravený — automatika beží." };
+  }
+  if (data.dry_run === true || mode === "dry_run" || mode === "dry-run") {
+    return { code: "saved_not_running", tone: "warn", textSk: "DRY-RUN je iba uložený — automatika nebeží." };
+  }
+  if (data.live_enabled === true || mode === "live") {
+    return { code: "saved_not_running", tone: "warn", textSk: "LIVE je iba uložený — automatika nebeží." };
+  }
+  return { code: "off", tone: "dim", textSk: "Automatika je vypnutá." };
+}
+
 export function normalizeSessionEntry(bookmaker, raw, nowRef = null, sessionBooks = SESSION_BOOKS) {
   const bk = sessionBookId(bookmaker, sessionBooks);
   const src = raw && typeof raw === "object" ? raw : {};
@@ -1461,6 +1506,7 @@ export function normalizePilotStatus(raw) {
     sessions,
     lastSkip,
     recentSkips,
+    automation: deriveAutomationNotice(data),
     updatedAt: data.updated_at ?? data.now ?? null,
   };
 }
@@ -3802,6 +3848,8 @@ export function createPilotController({
       mode.haltedAttemptId ? `Pokus: ${mode.haltedAttemptId}` : "",
     ].filter(Boolean).join(" · ");
 
+    const automationNotice = verified ? st.automation : null;
+
     const haltBanner = verified && mode.isHalted
       ? h("div", { class: "p-pl-halt-banner", role: "alert", "data-pilot-halt-banner": "true" },
         h("div", { class: "p-pl-halt-copy" },
@@ -4099,6 +4147,13 @@ export function createPilotController({
           },
             h("span", { class: "p-pl-estop-dot", "aria-hidden": "true" }),
             busyAction === "emergency-stop" ? "Zastavujem…" : "NÚDZOVÝ STOP"))),
+      automationNotice
+        ? h("p", {
+          class: `p-pl-automation-notice is-${automationNotice.tone}`,
+          "data-pilot-automation": automationNotice.code,
+          role: "status",
+        }, automationNotice.textSk)
+        : null,
       statusError
         ? h("div", { class: "banner bad", role: "alert" }, ico("warn", { size: 16 }),
           h("span", status ? `Údaje môžu byť zastarané. ${statusError}` : statusError))

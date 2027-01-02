@@ -290,6 +290,10 @@ def _setup_pilot(args, routes, operator_origin, host, log, bettracker_enabled, b
             audit_reader=audit_reader,
             telegram_notifier=pilot_tg,
             exec_client=exec_client,
+            dispatcher_running=lambda: (
+                dispatcher is not None and arb is not None
+                and arb.pilot_dispatcher is dispatcher and dispatcher.is_running()
+            ),
         )
         if session_keeper is not None:
             session_keeper.start()
