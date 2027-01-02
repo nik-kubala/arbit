@@ -2,6 +2,16 @@
 
 ## Exekúcia – potvrdenie tiketu a obnova
 
+- `GET /api/pilot/status` odlišuje uložený režim od `automation.state`.
+  `ready` vyžaduje bežiaci dispečer (`dispatcher_running`), bežiace vyhľadávanie (`search_running`
+  zo skutočného `ArbSearch`) aj dostupnú službu bez blokácie (`browser_close_unconfirmed`,
+  `cpu_psi_guard` pre `cpu_psi_avg10 >= 35.0`, `mem_guard` pre `MemAvailable < 9.0 GiB`).
+  Dôvod `browser_close_unconfirmed` z `warm_pool` sa zachová aj pri `health.ok=true`, blokuje
+  `ready` a po potvrdenom ukončení sa obnoví. `dispatcher_not_running` aj tieto blokácie majú
+  prednosť pred `connecting`; `halted` má najvyššiu prednosť. Bez `automation.code === "ready"`
+  UI po uložení režimu nesmie potvrdiť zelené zapnutie. Pripravenosť automatiky negarantuje
+  dostupnosť konkrétnej dvojice. Obsadený prehliadač nesmie zdržať stav ostatných.
+
 - LIVE pilot: `settlement_proof/v1` vyžaduje všetkých 13 stavov `exception_status`, explicitné prázdne
   `risk_codes` aj publikačné `settlement_risk_codes`. `event.pilot_plan` v PLAN a snímke uchováva
   rovnaký dôkaz, vrstvy a nezávislé natívne údaje oboch výberov v poradí podania vrátane verzií

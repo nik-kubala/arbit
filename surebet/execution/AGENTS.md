@@ -85,6 +85,8 @@ real-money bets. Root rules in `AGENTS.md` also apply.
 
 Exec socket installation, explicit recovery and rollback use `phaseb-exec-units` (see
 `deploy/phase-b/README.md`). Never pull the guard into an exec start or rearm exec on collection recovery.
+After operator activation check broker health, dispatcher attachment and a real decision separately.
+Check `pids.events` for thread exhaustion even when the memory guard is healthy.
 
 ## 3. Required checks
 

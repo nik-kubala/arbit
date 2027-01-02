@@ -1749,6 +1749,10 @@ class PilotArbDispatcher:
         self._last_skip_seen: dict[tuple[str, float | None, str, str], float] = {}
         self._thread: threading.Thread | None = None
 
+    def is_running(self) -> bool:
+        with self._lock:
+            return not self._stop and self._thread is not None and self._thread.is_alive()
+
     def start(self) -> None:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():

@@ -1702,11 +1702,18 @@ class _WarmBrowserPoolManager:
         self._desired_reason: str = "mode_off"
         self._logged_in_warm_bks: tuple[str, ...] | None = None
         self._busy_bookmakers_fn: Callable[[], frozenset[str]] | None = None
+        self._on_close_confirmed: Callable[[], None] | None = None
         self._slot_holdoff_until: dict[str, float] = {bk: 0.0 for bk in WARM_ALL_BOOKMAKER_ORDER}
         self._warm_gen: int = 0
         self._warm_cancel_event = threading.Event()
         self._warm_thread: threading.Thread | None = None
         self._warming_active: bool = False
+        self._maint_cancel_event = threading.Event()
+        self._maint_thread: threading.Thread | None = None
+        self._maint_active: bool = False
+        self._maint_pending_shed: bool = False
+        self._maint_pending_reap: set[str] = set()
+        self._reaping: set[str] = set()
         self._tearing_down: bool = False
         self._updated_at: float = time.time()
 
@@ -1787,11 +1794,22 @@ class _WarmBrowserPoolManager:
     def _slot3_mem_ok(self) -> tuple[bool, float | None]:
         return self._admit_mem_ok()
 
+    def _snapshot_busy_bookmakers(self) -> set[str]:
+        busy: set[str] = set()
+        cb = self._busy_bookmakers_fn
+        if callable(cb):
+            try:
+                busy.update(cb())
+            except Exception:
+                pass
+        return busy
+
     def _maybe_shed_warm_slots(
         self,
         *,
         exclude: frozenset[str] | set[str] = frozenset(),
         busy_bookmakers: frozenset[str] | set[str] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> list[str]:
         """Auto-shed non-busy non-primary warm slots in reverse priority when MemAvailable < 9.5 GiB."""
         mem = _read_mem_avail_gib(self._meminfo_path)
@@ -1800,19 +1818,19 @@ class _WarmBrowserPoolManager:
         busy: set[str] = set(exclude)
         if busy_bookmakers is not None:
             busy.update(busy_bookmakers)
-        cb = self._busy_bookmakers_fn
-        if callable(cb):
-            try:
-                busy.update(cb())
-            except Exception:
-                pass
+        busy.update(self._snapshot_busy_bookmakers())
         shed: list[str] = []
         for bk in reversed(WARM_ALL_BOOKMAKER_ORDER):
+            if stop_event is not None and stop_event.is_set():
+                break
             if bk in DEFAULT_PILOT_PAIR or bk in busy:
                 continue
             cur_mem = _read_mem_avail_gib(self._meminfo_path)
             if cur_mem is None or cur_mem >= WARM_SHED_MIN_MEM_GIB:
                 break
+            with self._pool_lock:
+                if self._close_failed or bk in self._closing:
+                    continue
             slot = self._slots.get(bk)
             if slot is None:
                 continue
@@ -1821,13 +1839,117 @@ class _WarmBrowserPoolManager:
             try:
                 if bk in busy or slot.state in ("busy", "warming"):
                     continue
-                if slot.adapter is None and slot.proc is None and slot.xvfb is None and slot.relay_cm is None and slot.state == "off":
+                if (
+                    slot.adapter is None
+                    and slot.proc is None
+                    and slot.xvfb is None
+                    and slot.relay_cm is None
+                    and slot.state in ("off", "error")
+                ):
                     continue
                 self._close_slot_locked(slot, reason="shed_low_memory")
                 shed.append(bk)
             finally:
                 slot.lock.release()
         return shed
+
+    def _reap_dead_slot_nonblocking(self, bookmaker: str) -> None:
+        slot = self._slots.get(bookmaker)
+        if slot is None or not slot.lock.acquire(blocking=False):
+            return
+        try:
+            with self._pool_lock:
+                if (
+                    self._maint_cancel_event.is_set()
+                    or self._tearing_down
+                    or self._close_failed
+                    or bookmaker in self._closing
+                ):
+                    return
+                self._reaping.add(bookmaker)
+            self._refresh_slot_liveness_locked(slot)
+        finally:
+            with self._pool_lock:
+                self._reaping.discard(bookmaker)
+            slot.lock.release()
+
+    def _schedule_background_maintenance(
+        self,
+        *,
+        shed: bool = False,
+        reap_bookmakers: Iterable[str] = (),
+    ) -> bool:
+        reap = tuple(bk for bk in reap_bookmakers if bk in self._slots)
+        if not shed and not reap:
+            return False
+        with self._pool_lock:
+            if self._tearing_down or self._close_failed:
+                return False
+            self._maint_pending_shed = self._maint_pending_shed or bool(shed)
+            self._maint_pending_reap.update(reap)
+            if self._maint_active and self._maint_thread is not None and self._maint_thread.is_alive():
+                return True
+            self._maint_cancel_event.clear()
+            self._maint_active = True
+            t = threading.Thread(
+                target=self._run_background_maintenance,
+                name="exec-warm-maint",
+                daemon=True,
+            )
+            self._maint_thread = t
+            try:
+                t.start()
+            except RuntimeError:
+                self._maint_active = False
+                self._maint_thread = None
+                self._maint_pending_shed = False
+                self._maint_pending_reap.clear()
+                return False
+            return True
+
+    def _run_background_maintenance(self) -> None:
+        cur = threading.current_thread()
+        order = {bk: i for i, bk in enumerate(WARM_ALL_BOOKMAKER_ORDER)}
+        try:
+            while True:
+                with self._pool_lock:
+                    if self._maint_cancel_event.is_set() or self._tearing_down or self._close_failed:
+                        self._maint_pending_shed = False
+                        self._maint_pending_reap.clear()
+                        self._maint_active = False
+                        if self._maint_thread is cur:
+                            self._maint_thread = None
+                        return
+                    reap_bks = tuple(sorted(self._maint_pending_reap, key=lambda b: order.get(b, len(order))))
+                    self._maint_pending_reap.clear()
+                    do_shed = self._maint_pending_shed
+                    self._maint_pending_shed = False
+                    if not reap_bks and not do_shed:
+                        self._maint_active = False
+                        if self._maint_thread is cur:
+                            self._maint_thread = None
+                        return
+                for bk in reap_bks:
+                    if self._maint_cancel_event.is_set():
+                        break
+                    self._reap_dead_slot_nonblocking(bk)
+                if do_shed and not self._maint_cancel_event.is_set():
+                    self._maybe_shed_warm_slots(stop_event=self._maint_cancel_event)
+        finally:
+            with self._pool_lock:
+                if self._maint_thread is cur:
+                    self._maint_active = False
+                    self._maint_thread = None
+
+    def _stop_background_maintenance(self, *, join_timeout: float = 8.0) -> None:
+        t_wait: threading.Thread | None = None
+        with self._pool_lock:
+            self._maint_cancel_event.set()
+            self._maint_pending_shed = False
+            self._maint_pending_reap.clear()
+            t_wait = self._maint_thread
+        if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
+            t_wait.join(timeout=join_timeout)
 
     def check_host_guard(self, *, for_warm: bool = False) -> tuple[bool, str, str]:
         psi = _read_cpu_psi_avg10(self._cpu_psi_path)
@@ -1842,14 +1964,16 @@ class _WarmBrowserPoolManager:
     def _is_slot_alive_locked(self, slot: _ManagedBrowserSlot) -> bool:
         if slot.adapter is None or self._close_failed:
             return False
-        if slot.custom_alive_fn is not None:
+        alive_fn = slot.custom_alive_fn
+        if alive_fn is not None:
             try:
-                return bool(slot.custom_alive_fn())
+                return bool(alive_fn())
             except Exception:
                 return False
-        if slot.proc is not None:
+        proc = slot.proc
+        if proc is not None:
             try:
-                if slot.proc.poll() is not None:
+                if proc.poll() is not None:
                     return False
             except (OSError, subprocess.SubprocessError):
                 return False
@@ -2003,6 +2127,10 @@ class _WarmBrowserPoolManager:
         with self._pool_lock:
             self._closing.discard(slot.bookmaker)
             self._updated_at = time.time()
+            confirmed = proc is not None and not self._closing and not self._tearing_down
+        # File-lock operations may take the pool lock. Never call back under it.
+        if confirmed and self._on_close_confirmed is not None:
+            self._on_close_confirmed()
 
         if was_live:
             # One journal line per real close; an already-closed slot logs nothing.
@@ -2506,6 +2634,7 @@ class _WarmBrowserPoolManager:
 
     def close_browser(self, *, reason: str = "") -> None:
         """Close live slots concurrently; unconfirmed browsers stay quarantined."""
+        self._stop_background_maintenance(join_timeout=8.0)
         live_bks: list[str] = []
         for bk in self._slots:
             slot = self._slots[bk]
@@ -2533,9 +2662,22 @@ class _WarmBrowserPoolManager:
             return None
         return round(sum(vals), 1)
 
-    def warm_status(self, *, include_bookmakers: Iterable[str] = ()) -> dict[str, Any]:
-        # Fast non-blocking RAM shed check strictly outside slot.lock / _pool_lock.
-        self._maybe_shed_warm_slots()
+    def warm_status(
+        self,
+        *,
+        include_bookmakers: Iterable[str] = (),
+        allow_blocking_close: bool = True,
+    ) -> dict[str, Any]:
+        low_mem_shed_check = False
+        busy_for_shed: set[str] = set()
+        if allow_blocking_close:
+            # Fast non-blocking RAM shed check strictly outside slot.lock / _pool_lock.
+            self._maybe_shed_warm_slots()
+        else:
+            mem_for_shed = _read_mem_avail_gib(self._meminfo_path)
+            if mem_for_shed is not None and mem_for_shed < WARM_SHED_MIN_MEM_GIB:
+                low_mem_shed_check = True
+                busy_for_shed = self._snapshot_busy_bookmakers()
 
         with self._pool_lock:
             logged_in = self._logged_in_warm_bks
@@ -2544,30 +2686,89 @@ class _WarmBrowserPoolManager:
             warming = self._warming_active
             tearing = self._tearing_down
             updated_at = self._updated_at
+            closing_bks = frozenset(self._closing)
+            reaping_bks = frozenset(self._reaping)
 
         extra_include = frozenset(include_bookmakers)
         logged_set = frozenset(logged_in) if logged_in is not None else frozenset()
         visible_bks = list(WARM_BOOKMAKER_ORDER)
         browsers: dict[str, dict[str, Any]] = {}
         rss_vals: list[float] = []
+        dead_to_reap: list[str] = []
+        need_shed = False
         for bk in WARM_ALL_BOOKMAKER_ORDER:
             slot = self._slots[bk]
             include_extra = bk in WARM_BOOKMAKER_ORDER or bk in logged_set or bk in extra_include
-            with slot.lock:
-                if self._refresh_slot_liveness_locked(slot):
-                    slot.rss_mib = self._measure_slot_rss_locked(slot)
-                if not include_extra and slot.state == "off":
-                    continue
-                if bk not in visible_bks:
-                    visible_bks.append(bk)
-                snap = slot.snapshot()
-                if account_access_stopped(bk) and slot.state == "ready":
-                    snap.update(state="error", last_error="access_stop")
-                if self._close_failed and slot.state != "off":
-                    snap.update(state="error", last_error=CLOSE_UNCONFIRMED)
-                browsers[bk] = snap
-                if snap["rss_mib"] is not None:
-                    rss_vals.append(float(snap["rss_mib"]))
+            # A different browser may be waiting for navigation or shutdown.
+            # A contested slot cannot prove readiness or safe cleanup.
+            if not slot.lock.acquire(blocking=False):
+                snap = _ManagedBrowserSlot(bk).snapshot()
+                with self._pool_lock:
+                    is_reaping = bk in reaping_bks or bk in self._reaping
+                if is_reaping:
+                    snap["state"] = "error"
+                    snap["last_error"] = "browser_process_exited"
+                else:
+                    snap["state"] = "warming"
+            else:
+                try:
+                    if allow_blocking_close:
+                        if self._refresh_slot_liveness_locked(slot):
+                            slot.rss_mib = self._measure_slot_rss_locked(slot)
+                        snap = slot.snapshot()
+                    else:
+                        if self._close_failed or (slot.state in ("off", "warming", "error") and slot.adapter is None):
+                            snap = slot.snapshot()
+                        elif self._is_slot_alive_locked(slot):
+                            slot.rss_mib = self._measure_slot_rss_locked(slot)
+                            snap = slot.snapshot()
+                        else:
+                            snap = slot.snapshot()
+                            snap.update(
+                                state="error",
+                                browser_mode="off",
+                                parked_url=None,
+                                parked_at=None,
+                                rss_mib=None,
+                                tab_count=0,
+                                last_error="browser_process_exited",
+                            )
+                            if bk not in closing_bks:
+                                dead_to_reap.append(bk)
+                        if (
+                            low_mem_shed_check
+                            and not tearing
+                            and not self._close_failed
+                            and not need_shed
+                            and bk not in DEFAULT_PILOT_PAIR
+                            and bk not in busy_for_shed
+                            and bk not in closing_bks
+                            and bk not in dead_to_reap
+                            and slot.state not in ("busy", "warming")
+                            and (
+                                slot.adapter is not None
+                                or slot.proc is not None
+                                or slot.xvfb is not None
+                                or slot.relay_cm is not None
+                            )
+                        ):
+                            need_shed = True
+                finally:
+                    slot.lock.release()
+            if not include_extra and snap["state"] == "off":
+                continue
+            if bk not in visible_bks:
+                visible_bks.append(bk)
+            if account_access_stopped(bk) and snap["state"] in ("warming", "ready"):
+                snap.update(state="error", last_error="access_stop")
+            if self._close_failed and snap["state"] != "off":
+                snap.update(state="error", last_error=CLOSE_UNCONFIRMED)
+            browsers[bk] = snap
+            if snap["rss_mib"] is not None:
+                rss_vals.append(float(snap["rss_mib"]))
+
+        if not allow_blocking_close and (need_shed or dead_to_reap):
+            self._schedule_background_maintenance(shed=need_shed, reap_bookmakers=dead_to_reap)
 
         eligible_bks = _warm_order(logged_in)
         all_states = [browsers[bk]["state"] for bk in visible_bks if bk in browsers]
@@ -2784,16 +2985,20 @@ class _WarmBrowserPoolManager:
                 t_wait = self._warm_thread
             if t_wait is not None and t_wait.is_alive() and t_wait is not threading.current_thread():
                 t_wait.join(timeout=8.0)
+            self._stop_background_maintenance(join_timeout=8.0)
             self.close_browser(reason=f"warm_sync_off:{self._desired_reason}")
             with self._pool_lock:
                 self._tearing_down = False
                 self._updated_at = time.time()
-            return self.warm_status()
+            if self._on_close_confirmed is not None and not self.has_unconfirmed_close:
+                self._on_close_confirmed()
+            return self.warm_status(allow_blocking_close=False)
 
         if self.has_unconfirmed_close:
-            return self.warm_status()
+            return self.warm_status(allow_blocking_close=False)
 
-        self._maybe_shed_warm_slots()
+        if blocking:
+            self._maybe_shed_warm_slots()
 
         now_m = time.monotonic()
         with self._pool_lock:
@@ -2841,7 +3046,7 @@ class _WarmBrowserPoolManager:
             if not (bk not in DEFAULT_PILOT_PAIR and not ok_admit and not self.is_slot_warm_ready(bk))
         ]
         if not eligible_bks or all(self.is_slot_warm_ready(bk) for bk in eligible_bks):
-            return self.warm_status()
+            return self.warm_status(allow_blocking_close=False)
 
         started_async = False
         start_failed = False
@@ -2877,15 +3082,15 @@ class _WarmBrowserPoolManager:
         # IMPORTANT: Call warm_status() strictly OUTSIDE self._pool_lock to preserve the
         # global lock order (slot.lock -> _pool_lock) and prevent AB-BA deadlock.
         if started_async or start_failed:
-            return self.warm_status()
+            return self.warm_status(allow_blocking_close=False)
 
         if existing is not None:
             if blocking and existing is not threading.current_thread():
                 existing.join(timeout=45.0)
-            return self.warm_status()
+            return self.warm_status(allow_blocking_close=False)
 
         self._run_staggered_warmup(gen, lock_acquire=lock_acquire, lock_release=lock_release)
-        return self.warm_status()
+        return self.warm_status(allow_blocking_close=False)
 
     def pause_background_warmup(self) -> None:
         """Stop any pending background stagger warmup without tearing down already-warm slots."""
@@ -2939,6 +3144,7 @@ class _WarmBrowserPoolManager:
             self._warm_gen += 1
             self._warm_cancel_event.set()
             self._warming_active = False
+            self._maint_pending_reap.discard(bookmaker)
             self._desired_reason = clean_reason
             if eff_holdoff > 0.0:
                 until = time.monotonic() + eff_holdoff
@@ -3338,6 +3544,7 @@ class ExecBrokerHandler:
         self._close_failed = False
         self._lock_fd: int | None = None
         self._warm_lock_fd: int | None = None
+        self._warm_unlock_pending = False
         self._active_attempt_id: str | None = None
         self._used_attempt_ids: set[str] = set()
         self._starting_attempt = False
@@ -3359,6 +3566,8 @@ class ExecBrokerHandler:
         self._pending_warm_teardown_reason: str | None = None
         if hasattr(self._browsers, "_busy_bookmakers_fn"):
             self._browsers._busy_bookmakers_fn = self._busy_warm_bookmakers
+        if hasattr(self._browsers, "_on_close_confirmed"):
+            self._browsers._on_close_confirmed = self._finish_deferred_warm_unlock
         self._financial = self._live_plan = None
         self._submitting = False
         self._financial_error = "approval_invalid"
@@ -3432,20 +3641,29 @@ class ExecBrokerHandler:
         with self._state_lock:
             return self._halted
 
-    def _warm_pool_snapshot(self, *, include_bookmakers: Iterable[str] = ()) -> dict[str, Any]:
+    def _warm_pool_snapshot(
+        self,
+        *,
+        include_bookmakers: Iterable[str] = (),
+        allow_blocking_close: bool = False,
+    ) -> dict[str, Any]:
         fn = getattr(self._browsers, "warm_status", None)
         if callable(fn):
             extra = tuple(include_bookmakers)
-            if extra:
-                try:
-                    sig = inspect.signature(fn)
-                    if "include_bookmakers" in sig.parameters or any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                    ):
-                        return fn(include_bookmakers=extra)
-                except (TypeError, ValueError):
-                    return fn(include_bookmakers=extra)
-            return fn()
+            kwargs: dict[str, Any] = {}
+            try:
+                params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                params = None
+            if extra and (
+                params is None
+                or "include_bookmakers" in params
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            ):
+                kwargs["include_bookmakers"] = extra
+            if not allow_blocking_close and params is not None and "allow_blocking_close" in params:
+                kwargs["allow_blocking_close"] = False
+            return fn(**kwargs)
         pool = _default_off_warm_pool()
         if self._close_failed:
             pool.update(state="degraded", reason=CLOSE_UNCONFIRMED)
@@ -3513,6 +3731,8 @@ class ExecBrokerHandler:
             if self._lock_fd is not None:
                 return False
             if self._warm_lock_fd is not None:
+                # The next launch has taken ownership before the close callback.
+                self._warm_unlock_pending = False
                 return True
             self._lock_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -3532,10 +3752,17 @@ class ExecBrokerHandler:
                     pass
                 return False
 
+    def _finish_deferred_warm_unlock(self) -> None:
+        with self._file_lock_mutex:
+            if self._warm_unlock_pending:
+                self._release_warm_lock()
+
     def _release_warm_lock(self) -> None:
         with self._file_lock_mutex:
             if self._close_blocked() or self._pending_warm_teardown_reason:
+                self._warm_unlock_pending = self._warm_lock_fd is not None
                 return
+            self._warm_unlock_pending = False
             if self._warm_lock_fd is not None:
                 try:
                     fcntl.flock(self._warm_lock_fd, fcntl.LOCK_UN)
@@ -3685,13 +3912,26 @@ class ExecBrokerHandler:
             session = self._active_audit_session
         self._finish_attempt_cleanup(reason=reason or "shutdown", expected_session=session, full_cleanup=True)
 
-    def check_idle_expiry(self) -> None:
+    def check_idle_expiry(self, *, background: bool = False) -> threading.Thread | None:
         with self._state_lock:
             if (self._active_attempt_id is None or self._cleanup_in_flight or self._bookmaker_op_in_flight
                     or time.monotonic() - self._last_activity_ts <= DEFAULT_ATTEMPT_IDLE_SEC):
                 return
             self._cleanup_in_flight = True
             session = self._active_audit_session
+            if background:
+                worker = threading.Thread(
+                    target=self._finish_attempt_cleanup,
+                    kwargs={"reason": "idle_timeout", "expected_session": session},
+                    name="exec-idle-cleanup",
+                )
+                try:
+                    worker.start()
+                except RuntimeError:
+                    # Keep the owner and retry expiry on the next listener tick.
+                    self._cleanup_in_flight = False
+                    return None
+                return worker
         self._finish_attempt_cleanup(reason="idle_timeout", expected_session=session)
 
     def _start_conflict(self, attempt_id: str) -> dict[str, Any] | None:
@@ -4104,14 +4344,15 @@ class ExecBrokerHandler:
                     return _json_err(409, "pilot_halted", "Pilot je pozastavený.")
 
         # A foreign finish must not expire the rightful owner, even when idle.
-        if op not in ("finish_attempt", "start_attempt"):
+        # Read-only status RPCs must never block on idle-expiry teardown.
+        if op not in ("finish_attempt", "start_attempt", "health", "warm_status"):
             self.check_idle_expiry()
             with self._state_lock:
                 if self._teardown_in_flight and op == "check_session_health":
                     return _json_err(409, "single_flight_busy", "Prebieha teardown.")
-                if op not in ("health", "warm_status", "warm_teardown", "warm_sync") and self._close_blocked():
+                if op not in ("warm_teardown", "warm_sync") and self._close_blocked():
                     return self._close_error()
-                if (self._starting_attempt or self._cleanup_in_flight) and op not in ("health", "warm_status"):
+                if self._starting_attempt or self._cleanup_in_flight:
                     if op != "warm_sync" or self._active_attempt_id is None:
                         return _json_err(409, "single_flight_busy", "Prebieha štart alebo ukončenie pokusu.")
 
@@ -5259,6 +5500,7 @@ def serve_forever(
                 failure.add_note(f"{name} also failed: {type(exc).__name__}")
 
     conn_pool = None
+    idle_worker = None
     conn = None
     try:
         signal.signal(signal.SIGTERM, _on_sig)
@@ -5266,7 +5508,8 @@ def serve_forever(
         listen_sock.settimeout(1.0)
         conn_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="exec-broker-conn")
         while not stopping():
-            handler.check_idle_expiry()
+            if idle_worker is None or not idle_worker.is_alive():
+                idle_worker = handler.check_idle_expiry(background=True)
             if stopping():
                 break
             try:
@@ -5305,6 +5548,8 @@ def serve_forever(
             finish_step("client close", conn.close)
         if conn_pool is not None:
             finish_step("connection drain", lambda: conn_pool.shutdown(wait=True))
+        if idle_worker is not None:
+            finish_step("idle cleanup drain", idle_worker.join)
         finish_step("broker cleanup", lambda: handler.cleanup_all(reason="broker_exit"))
     if failure is not None:
         raise failure

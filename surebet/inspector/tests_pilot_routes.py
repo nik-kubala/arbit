@@ -31,6 +31,7 @@ from ..execution.pilot_contracts import (
 )
 from ..execution.pilot_exec_bridge import PilotDeferError
 from ..execution.pilot_store import PilotStore
+from . import pilot_routes as pilot_routes_mod
 from . import server as srv_mod
 from .__main__ import _setup_pilot
 from .pilot_routes import (
@@ -4237,6 +4238,778 @@ class PilotRoutesTest(unittest.TestCase):
             with self.subTest(case=case):
                 bridge.check_responses[book] = {**good, **change}
                 self._assert_check_cash(routes, store, book, logged_in=logged_in)
+
+    def _automation_routes(
+        self, root: Path, service, *, exec_client=None, dispatcher_running=None,
+        search_running=None, clock=None,
+    ):
+        """Fresh RouteRegistry per call: the exec-health cache is closure state (4 s TTL)."""
+        auth_file = root / "owner.sha256"
+        _write_auth(auth_file)
+        routes = RouteRegistry()
+        register_pilot_routes(
+            routes, service, ORIGIN, auth_file,
+            exec_client=exec_client, dispatcher_running=dispatcher_running,
+            search_running=search_running,
+            clock=clock or (lambda: 1797424230.0),
+        )
+        return routes
+
+    def _get_automation(self, routes) -> dict:
+        with _running_server(routes) as port:
+            st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+            self.assertEqual(st, 200, raw)
+            body = json.loads(raw)
+        self.assertIn("automation", body)
+        return body
+
+    def test_status_automation_saved_dry_run_is_not_a_running_automation(self):
+        """A persisted dry_run flag must never be presented as a prepared automation."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            _auth, store, wrapper, _bridge, _audit_dir, routes = self._make_stack(root, clock=lambda: now)
+            with _running_server(routes) as port:
+                # Mode off: nothing saved, nothing running.
+                body = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])
+                auto = body["automation"]
+                self.assertEqual(body["mode"], "off")
+                self.assertEqual(auto["state"], "off")
+                self.assertEqual(auto["reason"], "mode_off")
+                self.assertFalse(auto["ready"] or auto["dispatcher_running"] or auto["exec_available"])
+                self.assertEqual(auto["label_sk"], "Automatika vypnutá")
+
+                # Save dry_run via the real config endpoint: still no exec client
+                # and no dispatcher callback, so the UI must not show success.
+                st, _, raw = _call(port, "POST", "/api/pilot/config", {"mode": "dry_run"}, headers=POST_CREDS)
+                self.assertEqual(st, 200, raw)
+                status = json.loads(raw)["status"]
+                self.assertTrue(status["dry_run"])
+                self.assertEqual(status["mode"], "dry_run")
+                auto = status["automation"]
+                self.assertEqual(auto["state"], "saved_not_running")
+                self.assertEqual(auto["reason"], "dispatcher_not_running")
+                self.assertFalse(auto["ready"])
+                self.assertFalse(auto["dispatcher_running"])
+                self.assertFalse(auto["exec_available"])
+                self.assertIn("DRY-RUN", auto["label_sk"])
+                self.assertIn("uložený", auto["label_sk"])
+                self.assertIn("nebeží", auto["label_sk"])
+
+                # GET status agrees with the POST response.
+                auto = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])["automation"]
+                self.assertEqual(auto["state"], "saved_not_running")
+                self.assertFalse(auto["ready"])
+            self.assertTrue(store.get_config().dry_run)
+
+    def test_status_automation_ready_only_with_dispatcher_and_healthy_exec(self):
+        """Ready requires: callback returning True AND configured, healthy exec broker."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            store = PilotStore(
+                root / "pilot_dir" / "pilot.sqlite3",
+                reset_live_on_boot=True,
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+                clock=lambda: now,
+            )
+            self.addCleanup(store.close)
+            store.update_config({"mode": "dry_run"})
+            service = _RevokingPilotServiceWrapper(store)
+            health_reply = {"ok": True, "exec_broker_live_allowed": False, "warm_pool": None}
+
+            def health(**_kwargs):
+                if isinstance(health_reply["ok"], Exception):
+                    raise health_reply["ok"]
+                return dict(health_reply)
+
+            client = SimpleNamespace(health=health)
+
+            def automation_for(dispatcher_running, *, search_running=lambda: True):
+                routes = self._automation_routes(
+                    root, service, exec_client=client,
+                    dispatcher_running=dispatcher_running,
+                    search_running=search_running,
+                    clock=lambda: now,
+                )
+                return self._get_automation(routes)["automation"]
+
+            # No callback wired -> fail closed even with a healthy exec broker.
+            auto = automation_for(None)
+            self.assertFalse(auto["dispatcher_running"])
+            self.assertTrue(auto["exec_available"])
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "dispatcher_not_running"))
+            self.assertFalse(auto["ready"])
+
+            # Explicit False, an exception and a truthy non-True result all fail closed.
+            for bad_callback in (lambda: False, lambda: 1, lambda: "yes"):
+                with self.subTest(callback=bad_callback):
+                    auto = automation_for(bad_callback)
+                    self.assertFalse(auto["dispatcher_running"])
+                    self.assertFalse(auto["ready"])
+                    self.assertEqual(auto["reason"], "dispatcher_not_running")
+
+            def boom():
+                raise RuntimeError("dispatcher probe failed")
+
+            auto = automation_for(boom)
+            self.assertFalse(auto["dispatcher_running"])
+            self.assertFalse(auto["ready"])
+            self.assertEqual(auto["reason"], "dispatcher_not_running")
+
+            # Dispatcher running + healthy exec + saved dry_run -> genuinely ready.
+            auto = automation_for(lambda: True)
+            self.assertTrue(auto["dispatcher_running"])
+            self.assertTrue(auto["exec_available"])
+            self.assertEqual((auto["state"], auto["reason"]), ("ready", None))
+            self.assertTrue(auto["ready"])
+            self.assertEqual(auto["label_sk"], "DRY-RUN pripravený")
+
+            # Exec broker reports not ok -> never a successful run.
+            health_reply["ok"] = False
+            auto = automation_for(lambda: True)
+            self.assertTrue(auto["dispatcher_running"])
+            self.assertFalse(auto["exec_available"])
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "exec_unavailable"))
+            self.assertFalse(auto["ready"])
+
+            # Exec health probe raising -> fail closed as unavailable.
+            health_reply["ok"] = RuntimeError("broker down")
+            auto = automation_for(lambda: True)
+            self.assertFalse(auto["exec_available"])
+            self.assertEqual(auto["reason"], "exec_unavailable")
+            self.assertFalse(auto["ready"])
+
+            # HALT wins over everything: never ready, never a successful run.
+            health_reply["ok"] = True
+            store.latch_halt(code="OPERATOR_EMERGENCY_STOP", reason="test stop")
+            routes = self._automation_routes(root, service, exec_client=client,
+                                             dispatcher_running=lambda: True,
+                                             search_running=lambda: True, clock=lambda: now)
+            body = self._get_automation(routes)
+            self.assertEqual(body["mode"], "halted")
+            self.assertTrue(body["halted"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("halted", "halted"))
+            self.assertFalse(auto["ready"])
+            self.assertEqual(auto["label_sk"], "Automatika zastavená chybou")
+
+    def test_status_automation_live_never_shows_success_with_blockers(self):
+        """LIVE readiness additionally needs the broker live allowance and clear live gates."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            auth_file = root / "owner.sha256"
+            _write_auth(auth_file)
+
+            def live_service(logged_in: bool):
+                sessions = {
+                    bk: ({"status": "logged_in", "logged_in": True, "last_checked_at": now}
+                         if logged_in else {"status": "logged_out", "logged_in": False})
+                    for bk in ("FortunaSK", "NikeSK")
+                }
+                raw = {
+                    "now": now, "mode": "live", "live_enabled": True, "dry_run": False,
+                    "master_env_live_allowed": True, "halted": False, "sessions": sessions,
+                }
+                return SimpleNamespace(get_status=lambda: dict(raw))
+
+            def live_automation(
+                service, *, live_allowed, dispatcher_running=lambda: True, search_running=lambda: True,
+            ):
+                client = SimpleNamespace(
+                    health=lambda **_kw: {"ok": True, "exec_broker_live_allowed": live_allowed, "warm_pool": None}
+                )
+                routes = self._automation_routes(
+                    root, service, exec_client=client,
+                    dispatcher_running=dispatcher_running,
+                    search_running=search_running,
+                    clock=lambda: now,
+                )
+                return self._get_automation(routes)
+
+            # Live saved, dispatcher running, exec healthy, but sessions logged out
+            # -> live blockers exist, so no successful run may be shown.
+            body = live_automation(live_service(logged_in=False), live_allowed=True)
+            self.assertEqual(body["mode"], "live")
+            self.assertFalse(body["can_enable_live"])
+            auto = body["automation"]
+            self.assertTrue(auto["dispatcher_running"])
+            self.assertTrue(auto["exec_available"])
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "live_blocked"))
+            self.assertFalse(auto["ready"])
+            self.assertIn("LIVE", auto["label_sk"])
+            self.assertIn("nebeží", auto["label_sk"])
+
+            # Broker forbids live even with clear gates -> still not ready.
+            body = live_automation(live_service(logged_in=True), live_allowed=False)
+            self.assertFalse(body["can_enable_live"])
+            self.assertIn("exec_broker_live_disabled", body["enable_live_blockers"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "live_blocked"))
+            self.assertFalse(auto["ready"])
+
+            # All conditions met: clear gates, broker live allowance, dispatcher running.
+            body = live_automation(live_service(logged_in=True), live_allowed=True)
+            self.assertTrue(body["can_enable_live"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("ready", None))
+            self.assertTrue(auto["ready"])
+            self.assertEqual(auto["label_sk"], "LIVE pripravený")
+
+            # ...but a not-running dispatcher still fails closed for live.
+            body = live_automation(live_service(logged_in=True), live_allowed=True,
+                                   dispatcher_running=lambda: False)
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "dispatcher_not_running"))
+            self.assertFalse(auto["ready"])
+
+    def test_status_automation_broker_startup_halt_is_connecting_not_pilot_halt(self):
+        """health.halted=True from a booting broker = temporary connection wait.
+
+        The broker starts with halted=True until its first PilotStore sync; the
+        status must show a distinct 'connecting' state, must NOT present it as a
+        pilot HALT and must never write any halt into the PilotStore DB.
+        """
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            store = PilotStore(
+                root / "pilot_dir" / "pilot.sqlite3",
+                reset_live_on_boot=True,
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+                clock=lambda: now,
+            )
+            self.addCleanup(store.close)
+            store.update_config({"mode": "dry_run"})
+            service = _RevokingPilotServiceWrapper(store)
+            health_reply = {"ok": True, "halted": True, "exec_broker_live_allowed": False, "warm_pool": None}
+
+            def health(**_kwargs):
+                return dict(health_reply)
+
+            client = SimpleNamespace(health=health)
+
+            def status_with_current_health():
+                routes = self._automation_routes(
+                    root, service, exec_client=client,
+                    dispatcher_running=lambda: True,
+                    search_running=lambda: True,
+                    clock=lambda: now,
+                )
+                return self._get_automation(routes)
+
+            # 1) Broker booted halted, store NOT halted: temporary 'connecting',
+            #    not a pilot HALT, not a successful run.
+            body = status_with_current_health()
+            self.assertFalse(body["halted"])
+            self.assertEqual(body["mode"], "dry_run")
+            self.assertTrue(body["exec_broker_halted"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("connecting", "broker_sync_pending"))
+            self.assertFalse(auto["ready"])
+            self.assertTrue(auto["broker_halted"])
+            self.assertTrue(auto["exec_available"])
+            self.assertEqual(auto["label_sk"], "Čaká sa na pripojenie exekúcie")
+            # No false HALT may be created in the DB by reading the status.
+            self.assertFalse(store.get_config().halted)
+            self.assertFalse(store.build_status()["halted"])
+            self.assertTrue(store.get_config().dry_run)
+
+            # 2) After the store sync reaches the broker (halted=False), the same
+            #    setup becomes genuinely ready.
+            health_reply["halted"] = False
+            body = status_with_current_health()
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("ready", None))
+            self.assertTrue(auto["ready"])
+            self.assertFalse(auto["broker_halted"])
+            self.assertFalse(body["exec_broker_halted"])
+
+            # 3) A real pilot HALT always wins over the broker flag.
+            health_reply["halted"] = True
+            store.latch_halt(code="OPERATOR_EMERGENCY_STOP", reason="test stop")
+            body = status_with_current_health()
+            self.assertTrue(body["halted"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("halted", "halted"))
+            self.assertFalse(auto["ready"])
+            self.assertEqual(auto["label_sk"], "Automatika zastavená chybou")
+
+            # 4) Broker unreachable (ok=False): fail closed as unavailable,
+            #    never as 'connecting' and never as a pilot HALT.
+            store.update_config({"acknowledge_halt": True, "acknowledge_reason": "test"})
+            store.update_config({"mode": "dry_run"})
+            health_reply["ok"] = False
+            body = status_with_current_health()
+            self.assertFalse(body["halted"])
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "exec_unavailable"))
+            self.assertFalse(auto["ready"])
+            self.assertFalse(store.get_config().halted)
+
+            # 5) Mode off: the broker startup halt is irrelevant, state stays 'off'.
+            health_reply["ok"] = True
+            health_reply["halted"] = True
+            store.update_config({"mode": "off"})
+            body = status_with_current_health()
+            auto = body["automation"]
+            self.assertEqual((auto["state"], auto["reason"]), ("off", "mode_off"))
+            self.assertFalse(auto["ready"])
+            self.assertFalse(store.get_config().halted)
+
+    def test_status_automation_browser_close_unconfirmed_blocks_and_recovers(self):
+        """P1: warm_pool browser_close_unconfirmed with health.ok=True stays visible, blocks ready and recovers."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            store = PilotStore(
+                root / "pilot_dir" / "pilot.sqlite3",
+                reset_live_on_boot=True,
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+                clock=lambda: now,
+            )
+            self.addCleanup(store.close)
+            store.update_config({"mode": "dry_run"})
+            service = _RevokingPilotServiceWrapper(store)
+            health_calls = [0]
+            sync_calls = [0]
+            health_reply = {
+                "ok": True,
+                "halted": False,
+                "exec_broker_live_allowed": False,
+                "cpu_psi_avg10": 3.0,
+                "mem_avail_gib": 14.0,
+                "warm_pool": {
+                    "desired_warm": False,
+                    "state": "degraded",
+                    "reason": "browser_close_unconfirmed",
+                    "browsers": {
+                        "FortunaSK": {"state": "error", "last_error": "browser_close_unconfirmed"},
+                        "NikeSK": {"state": "off", "last_error": None},
+                    },
+                },
+            }
+
+            def health(**_kwargs):
+                health_calls[0] += 1
+                return json.loads(json.dumps(health_reply))
+
+            def warm_sync(*_args, **_kwargs):
+                sync_calls[0] += 1
+                return {"ok": True}
+
+            client = SimpleNamespace(health=health, warm_sync=warm_sync)
+            routes = self._automation_routes(
+                root, service, exec_client=client,
+                dispatcher_running=lambda: True,
+                search_running=lambda: True,
+                clock=lambda: now,
+            )
+            real_monotonic = time.monotonic
+            offset = [0.0]
+            with patch.object(pilot_routes_mod.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]):
+                with _running_server(routes) as port:
+                    def fetch():
+                        st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                        self.assertEqual(st, 200, raw)
+                        return json.loads(raw)
+
+                    # 1) Pool reason + slot error with health.ok=True.
+                    body = fetch()
+                    self.assertTrue(body["exec_broker_ok"])
+                    self.assertFalse(body["halted"])
+                    self.assertFalse(store.get_config().halted)
+                    self.assertEqual(body["warm_pool"]["reason"], "browser_close_unconfirmed")
+                    self.assertEqual(body["warm_pool"]["state"], "degraded")
+                    auto = body["automation"]
+                    self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "browser_close_unconfirmed"))
+                    self.assertFalse(auto["ready"])
+                    self.assertFalse(body["can_enable_live"])
+                    self.assertIn("browser_close_unconfirmed", body["enable_live_blockers"])
+                    self.assertEqual(health_calls[0], 1)
+                    self.assertEqual(sync_calls[0], 0)
+
+                    # 2) Slot-level last_error alone still preserves browser_close_unconfirmed.
+                    offset[0] += 5.0
+                    health_reply["warm_pool"] = {
+                        "desired_warm": True,
+                        "state": "degraded",
+                        "reason": "mode_dry_run",
+                        "browsers": {
+                            "FortunaSK": {"state": "ready", "last_error": None},
+                            "NikeSK": {"state": "error", "last_error": "browser_close_unconfirmed"},
+                        },
+                    }
+                    body = fetch()
+                    self.assertEqual(body["warm_pool"]["reason"], "browser_close_unconfirmed")
+                    self.assertEqual(body["warm_pool"]["state"], "degraded")
+                    self.assertEqual(
+                        (body["automation"]["state"], body["automation"]["reason"]),
+                        ("saved_not_running", "browser_close_unconfirmed"),
+                    )
+                    self.assertFalse(body["automation"]["ready"])
+                    self.assertEqual(sync_calls[0], 0)
+
+                    # 3) Non-pool broker shape (empty browsers) with pool reason.
+                    offset[0] += 5.0
+                    health_reply["warm_pool"] = {
+                        "desired_warm": False,
+                        "state": "degraded",
+                        "reason": "browser_close_unconfirmed",
+                        "browsers": {},
+                    }
+                    body = fetch()
+                    self.assertEqual(body["warm_pool"]["reason"], "browser_close_unconfirmed")
+                    self.assertEqual(body["warm_pool"]["state"], "degraded")
+                    self.assertEqual(body["automation"]["reason"], "browser_close_unconfirmed")
+                    self.assertFalse(body["automation"]["ready"])
+
+                    # 4) Broker halted=True must NOT mask browser_close_unconfirmed as connecting.
+                    offset[0] += 5.0
+                    health_reply["halted"] = True
+                    body = fetch()
+                    self.assertEqual(
+                        (body["automation"]["state"], body["automation"]["reason"]),
+                        ("saved_not_running", "browser_close_unconfirmed"),
+                    )
+                    self.assertFalse(body["automation"]["ready"])
+
+                    # 5) Mode off still preserves warm_pool.reason while automation is off.
+                    offset[0] += 5.0
+                    health_reply["halted"] = False
+                    store.update_config({"mode": "off"})
+                    body = fetch()
+                    self.assertEqual(body["warm_pool"]["reason"], "browser_close_unconfirmed")
+                    self.assertEqual(body["warm_pool"]["state"], "degraded")
+                    self.assertEqual((body["automation"]["state"], body["automation"]["reason"]), ("off", "mode_off"))
+                    self.assertFalse(body["automation"]["ready"])
+
+                    # 6) Recovery on the SAME server after confirmed close.
+                    store.update_config({"mode": "dry_run"})
+                    offset[0] += 5.0
+                    health_reply["warm_pool"] = {
+                        "desired_warm": False,
+                        "state": "off",
+                        "reason": "mode_off",
+                        "browsers": {
+                            "FortunaSK": {"state": "off", "last_error": None},
+                            "NikeSK": {"state": "off", "last_error": None},
+                        },
+                    }
+                    before_calls = health_calls[0]
+                    body = fetch()
+                    self.assertEqual(health_calls[0], before_calls + 1)
+                    self.assertEqual(body["warm_pool"]["reason"], "mode_dry_run")
+                    self.assertEqual((body["automation"]["state"], body["automation"]["reason"]), ("ready", None))
+                    self.assertTrue(body["automation"]["ready"])
+                    self.assertNotIn("browser_close_unconfirmed", body["enable_live_blockers"])
+                    self.assertFalse(store.get_config().halted)
+
+    def test_status_automation_cpu_and_ram_guards_block_and_recover(self):
+        """P1: CPU PSI >= 35.0, MemAvailable < 9.0 GiB or warm_pool guard reasons block ready and recover."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            store = PilotStore(
+                root / "pilot_dir" / "pilot.sqlite3",
+                reset_live_on_boot=True,
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+                clock=lambda: now,
+            )
+            self.addCleanup(store.close)
+            store.update_config({"mode": "dry_run"})
+            service = _RevokingPilotServiceWrapper(store)
+            health_calls = [0]
+            health_reply: dict = {
+                "ok": True,
+                "halted": False,
+                "exec_broker_live_allowed": False,
+                "cpu_psi_avg10": 35.0,
+                "mem_avail_gib": 14.0,
+                "warm_pool": {"desired_warm": True, "state": "ready", "reason": "mode_dry_run", "browsers": {}},
+            }
+
+            def health(**_kwargs):
+                health_calls[0] += 1
+                return json.loads(json.dumps(health_reply))
+
+            client = SimpleNamespace(health=health)
+            routes = self._automation_routes(
+                root, service, exec_client=client,
+                dispatcher_running=lambda: True,
+                search_running=lambda: True,
+                clock=lambda: now,
+            )
+            real_monotonic = time.monotonic
+            offset = [0.0]
+            with patch.object(pilot_routes_mod.time, "monotonic", side_effect=lambda: real_monotonic() + offset[0]):
+                with _running_server(routes) as port:
+                    def fetch():
+                        st, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+                        self.assertEqual(st, 200, raw)
+                        return json.loads(raw)
+
+                    # 1) Exact CPU PSI boundary (35.0 >= 35.0).
+                    body = fetch()
+                    self.assertEqual(health_calls[0], 1)
+                    self.assertEqual(
+                        (body["automation"]["state"], body["automation"]["reason"]),
+                        ("saved_not_running", "cpu_psi_guard"),
+                    )
+                    self.assertFalse(body["automation"]["ready"])
+
+                    # 2) Low RAM (< 9.0 GiB).
+                    offset[0] += 5.0
+                    health_reply["cpu_psi_avg10"] = 5.0
+                    health_reply["mem_avail_gib"] = 8.9
+                    body = fetch()
+                    self.assertEqual(health_calls[0], 2)
+                    self.assertEqual(
+                        (body["automation"]["state"], body["automation"]["reason"]),
+                        ("saved_not_running", "mem_guard"),
+                    )
+                    self.assertFalse(body["automation"]["ready"])
+
+                    # 3) warm_pool reason cpu_psi_guard / mem_guard with omitted numeric metrics.
+                    for guard_reason in ("cpu_psi_guard", "mem_guard"):
+                        offset[0] += 5.0
+                        health_reply.pop("cpu_psi_avg10", None)
+                        health_reply.pop("mem_avail_gib", None)
+                        health_reply["warm_pool"] = {
+                            "desired_warm": True,
+                            "state": "degraded",
+                            "reason": guard_reason,
+                            "browsers": {},
+                        }
+                        body = fetch()
+                        self.assertEqual(body["warm_pool"]["reason"], guard_reason)
+                        self.assertEqual(
+                            (body["automation"]["state"], body["automation"]["reason"]),
+                            ("saved_not_running", guard_reason),
+                        )
+                        self.assertFalse(body["automation"]["ready"])
+
+                    # 4) Recovery at exact healthy boundary (34.9 < 35.0, 9.0 >= 9.0).
+                    offset[0] += 5.0
+                    health_reply["cpu_psi_avg10"] = 34.9
+                    health_reply["mem_avail_gib"] = 9.0
+                    health_reply["warm_pool"] = {
+                        "desired_warm": True,
+                        "state": "ready",
+                        "reason": "mode_dry_run",
+                        "browsers": {},
+                    }
+                    before = health_calls[0]
+                    body = fetch()
+                    self.assertEqual(health_calls[0], before + 1)
+                    self.assertEqual((body["automation"]["state"], body["automation"]["reason"]), ("ready", None))
+                    self.assertTrue(body["automation"]["ready"])
+
+    def test_status_automation_dispatcher_not_running_beats_connecting_on_broker_halt(self):
+        """P2: dispatcher_not_running must win over connecting when broker reports halted=True."""
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            auth_file = root / "owner.sha256"
+            _write_auth(auth_file)
+            for mode, extra in (
+                ("dry_run", {"dry_run": True, "live_enabled": False}),
+                ("live", {"dry_run": False, "live_enabled": True, "master_env_live_allowed": True}),
+            ):
+                with self.subTest(mode=mode):
+                    raw = {
+                        "now": now, "mode": mode, "halted": False, "sessions": {}, **extra,
+                    }
+                    service = SimpleNamespace(get_status=lambda r=raw: dict(r))
+                    client = SimpleNamespace(
+                        health=lambda **_kw: {
+                            "ok": True, "halted": True, "exec_broker_live_allowed": False, "warm_pool": None,
+                        }
+                    )
+                    routes_stopped = self._automation_routes(
+                        root, service, exec_client=client,
+                        dispatcher_running=lambda: False,
+                        search_running=lambda: True,
+                        clock=lambda: now,
+                    )
+                    body = self._get_automation(routes_stopped)
+                    auto = body["automation"]
+                    self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "dispatcher_not_running"))
+                    self.assertFalse(auto["ready"])
+                    self.assertTrue(auto["broker_halted"])
+
+                    routes_running = self._automation_routes(
+                        root, service, exec_client=client,
+                        dispatcher_running=lambda: True,
+                        search_running=lambda: True,
+                        clock=lambda: now,
+                    )
+                    body_conn = self._get_automation(routes_running)
+                    auto_conn = body_conn["automation"]
+                    self.assertEqual((auto_conn["state"], auto_conn["reason"]), ("connecting", "broker_sync_pending"))
+                    self.assertFalse(auto_conn["ready"])
+
+    def test_status_automation_search_stopped_blocks_and_setup_pilot_uses_real_arb(self):
+        """P2: stopped search blocks ready/connecting, and _setup_pilot probes the real ArbSearch instance."""
+        from .tests_thread_gate import _Writer, _make_arb, _wait_until
+        from .tests import _Clock
+
+        with _tmp_dir() as tmp:
+            root = Path(tmp).resolve()
+            os.chmod(root, 0o700)
+            now = 1797424230.0
+            store = PilotStore(
+                root / "pilot_dir" / "pilot.sqlite3",
+                reset_live_on_boot=True,
+                env={"PHASE_B_LIVE_EXECUTION": "0"},
+                clock=lambda: now,
+            )
+            self.addCleanup(store.close)
+            store.update_config({"mode": "dry_run"})
+            service = _RevokingPilotServiceWrapper(store)
+            health_reply = {"ok": True, "halted": False, "exec_broker_live_allowed": False, "warm_pool": None}
+            client = SimpleNamespace(health=lambda **_kw: dict(health_reply))
+
+            # Part A: fail-closed search_running callback variations (even when broker_halted=True).
+            for cb in (None, lambda: False, lambda: 1, lambda: "yes", lambda: (_ for _ in ()).throw(RuntimeError("boom"))):
+                for b_halted in (False, True):
+                    with self.subTest(cb=cb, broker_halted=b_halted):
+                        health_reply["halted"] = b_halted
+                        routes = self._automation_routes(
+                            root, service, exec_client=client,
+                            dispatcher_running=lambda: True,
+                            search_running=cb,
+                            clock=lambda: now,
+                        )
+                        auto = self._get_automation(routes)["automation"]
+                        self.assertFalse(auto["search_running"])
+                        self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "search_stopped"))
+                        self.assertFalse(auto["ready"])
+
+            # Part B: real _setup_pilot wired to real ArbSearch and local AF_UNIX stub exec-broker.
+            sock_path = root / "exec_stub.sock"
+            stop_stub = threading.Event()
+            srv_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv_sock.bind(str(sock_path))
+            srv_sock.listen(8)
+            srv_sock.settimeout(0.2)
+            warm_reply = {
+                "desired_warm": False,
+                "state": "off",
+                "reason": "mode_off",
+                "browsers": {},
+            }
+
+            def _serve_exec():
+                while not stop_stub.is_set():
+                    try:
+                        conn, _ = srv_sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        try:
+                            raw_line = conn.makefile("rb").readline(65536)
+                            if not raw_line:
+                                continue
+                            req = json.loads(raw_line.decode("utf-8"))
+                            op = req.get("op")
+                            if op == "health":
+                                reply = {
+                                    "ok": True,
+                                    "halted": False,
+                                    "exec_broker_live_allowed": False,
+                                    "cpu_psi_avg10": 1.0,
+                                    "mem_avail_gib": 14.0,
+                                    "warm_pool": warm_reply,
+                                }
+                            else:
+                                reply = {"ok": True, "warm_pool": warm_reply}
+                            conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+                        except OSError:
+                            continue
+
+            stub_thread = threading.Thread(target=_serve_exec, daemon=True, name="test-exec-stub")
+            stub_thread.start()
+
+            writer = _Writer()
+            arb = _make_arb(_Clock(now), writer=writer)
+            arb.run_once = lambda: 0.0  # type: ignore[method-assign]
+            auth_file = root / "setup_owner.sha256"
+            _write_auth(auth_file)
+            setup_routes = RouteRegistry()
+            setup_args = SimpleNamespace(
+                pilot_state_db=str(root / "real_setup" / "state.sqlite3"),
+                pilot_audit_dir=str(root / "real_audits"),
+                pilot_session_socket=None,
+                pilot_audit_socket=None,
+                pilot_exec_socket=str(sock_path),
+                bettracker_auth_file=str(auth_file),
+                history_dir=str(root / "real_hist"),
+            )
+            pilot_ctx = _setup_pilot(
+                setup_args, setup_routes, ORIGIN, "127.0.0.1", logging.getLogger("test"), True, arb=arb,
+            )
+            self.assertIsNotNone(pilot_ctx)
+            try:
+                with _running_server(setup_routes) as port:
+                    st, _, raw = _call(port, "POST", "/api/pilot/config", {"mode": "dry_run"}, headers=POST_CREDS)
+                    self.assertEqual(st, 200, raw)
+                    # ArbSearch not started yet -> dispatcher runs, search stopped.
+                    body = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])
+                    auto = body["automation"]
+                    self.assertTrue(auto["dispatcher_running"])
+                    self.assertFalse(auto["search_running"])
+                    self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "search_stopped"))
+                    self.assertFalse(auto["ready"])
+
+                    # Start real ArbSearch -> becomes ready.
+                    ok, why = arb.start(min_profit=1.0, stake=10.0)
+                    self.assertTrue(ok, why)
+                    self.assertTrue(_wait_until(lambda: arb._thread is not None and arb._thread.is_alive()))
+                    body = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])
+                    auto = body["automation"]
+                    self.assertTrue(auto["search_running"])
+                    self.assertEqual((auto["state"], auto["reason"]), ("ready", None))
+                    self.assertTrue(auto["ready"])
+
+                    # Archive RAM block -> immediately fails closed as search_stopped.
+                    writer.ram_pending = 1
+                    body = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])
+                    auto = body["automation"]
+                    self.assertFalse(auto["search_running"])
+                    self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "search_stopped"))
+                    self.assertFalse(auto["ready"])
+
+                    # Stop real ArbSearch -> stays search_stopped even after RAM clears.
+                    writer.ram_pending = 0
+                    self.assertTrue(arb.stop(join_timeout=5.0))
+                    body = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])
+                    auto = body["automation"]
+                    self.assertFalse(auto["search_running"])
+                    self.assertEqual((auto["state"], auto["reason"]), ("saved_not_running", "search_stopped"))
+                    self.assertFalse(auto["ready"])
+            finally:
+                try:
+                    arb.stop(join_timeout=2.0)
+                except Exception:
+                    pass
+                pilot_ctx.close()
+                stop_stub.set()
+                try:
+                    srv_sock.close()
+                except OSError:
+                    pass
+                stub_thread.join(timeout=3.0)
 
 
 def run() -> None:

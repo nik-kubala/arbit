@@ -62,6 +62,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   Bind both stakes to their selections. Keep the earliest deadline through both clicks and recovery.
   Never treat a missing provider record as a rejection
   (see the execution guide).
+- **DRY-RUN:** stav pripojenia a dispečera over cez `automation` v `/api/pilot/status`.
+  Uložený režim sám nepotvrdzuje beh. Over cez `surebet.inspector.tests_pilot_routes`.
 - **Prefill:** `stake_prefill.filled=false` does not prove the field is empty. If `typing_started=true` and
   verification fails, warn the operator to check the stake manually and avoid submission. Never clear or retry.
   For external BetTracker tickets, HUD `event_name` is native and `outcome` follows Inspector order.

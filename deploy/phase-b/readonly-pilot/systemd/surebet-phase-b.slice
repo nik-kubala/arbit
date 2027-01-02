@@ -15,4 +15,4 @@ MemorySwapMax=0
 # Lower scheduling priority than surebet-server scrapers (CPUWeight=20) is enforced via CPUWeight=10, IOWeight=10, and service Nice=10.
 CPUWeight=10
 IOWeight=10
-TasksMax=512
+TasksMax=1024

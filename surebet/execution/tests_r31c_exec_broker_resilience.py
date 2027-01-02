@@ -1,14 +1,18 @@
 """R31c Track B offline unit tests: exec-broker thread-exhaustion resilience, RAM thresholds, and SPA hydration wait."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
+import os
 from pathlib import Path
 import signal
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +21,7 @@ from surebet.execution.adapters.stake import StakeDryRunAdapter
 from surebet.execution.adapters.synottip import SynottipDryRunAdapter
 from surebet.execution.adapters.tests_adapters import FakeElement
 from surebet.execution.adapters.tipsport import TipsportDryRunAdapter
+from surebet.execution.pilot_exec_bridge import UnixSocketExecClient
 from surebet.execution.readers.models import AccessGateKind
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -241,6 +246,472 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
             slot_launcher=_launcher,
         )
         return pool, mem_p, launch_log, close_log
+
+    def _make_handler_env(
+        self,
+        root: Path,
+        *,
+        mem_gib: float = 10.5,
+        on_close=None,
+    ):
+        profiles_dir = root / "profiles"
+        audit_dir = root / "audit"
+        psi_p = root / "psi"
+        mem_p = root / "mem"
+        psi_p.write_text("some avg10=4.00 avg60=3.50 avg300=3.00 total=1\n", encoding="utf-8")
+        self._set_mem(mem_p, mem_gib)
+
+        alive: dict[str, bool] = {}
+        launch_log: list[str] = []
+        close_log: list[str] = []
+
+        def _launcher(bk: str, *, pilot_guard=None):
+            del pilot_guard
+            prof = profiles_dir / bk
+            prof.mkdir(parents=True, exist_ok=True)
+            launch_log.append(bk)
+            alive[bk] = True
+
+            def _close(_bk: str = bk) -> None:
+                if on_close is not None:
+                    on_close(_bk)
+                alive[_bk] = False
+                close_log.append(_bk)
+
+            return {
+                "adapter": _FakeAdapter(bk),
+                "driver": _FakeDriver(self.mod.WARM_ALL_SHELL_URLS[bk]),
+                "profile_path": prof,
+                "tab_count": 1,
+                "parked_url": self.mod.WARM_ALL_SHELL_URLS[bk],
+                "rss_mib": 250.0,
+                "alive_fn": lambda _bk=bk: bool(alive.get(_bk, False)),
+                "close_fn": _close,
+            }
+
+        pool = self.mod._WarmBrowserPoolManager(
+            profiles_dir=profiles_dir,
+            proxy_config="/nonexistent/proxy.json",
+            cpu_psi_path=str(psi_p),
+            meminfo_path=str(mem_p),
+            warm_stagger_sec=0.0,
+            slot_launcher=_launcher,
+        )
+        handler = self.mod.ExecBrokerHandler(
+            audit_dir=audit_dir,
+            profiles_dir=profiles_dir,
+            proxy_config="/nonexistent/proxy.json",
+            lock_file=None,
+            cpu_psi_path=str(psi_p),
+            meminfo_path=str(mem_p),
+            warm_stagger_sec=0.0,
+            env={"PHASE_B_LIVE_EXECUTION": "0"},
+            browser_manager=pool,
+        )
+        return pool, handler, mem_p, alive, launch_log, close_log
+
+    def _wait_until(self, predicate, *, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return bool(predicate())
+
+    def test_deferred_warm_unlock_after_confirmed_ram_shed(self) -> None:
+        closing, release = threading.Event(), threading.Event()
+
+        def closing_tipos(book):
+            if book == "Tipos":
+                closing.set()
+                release.wait(5)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pool, handler, mem, *_ = self._make_handler_env(root, on_close=closing_tipos)
+            handler._lock_file = root / "broker.lock"
+            try:
+                pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK", "Tipos"])
+                pool._slots["Tipos"].proc = MagicMock()
+                pool._slots["Tipos"].proc.poll.return_value = 0
+                self.assertTrue(handler._acquire_warm_lock("warm-NikeSK"))
+                self._set_mem(mem, 9.4)
+                handler.handle({"op": "health"})
+                self.assertTrue(closing.wait(2))
+                worker = pool._maint_thread
+                handler._release_warm_lock()
+                with handler._lock_file.open("r+") as other:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    release.set()
+                    worker.join(3)
+                    self.assertFalse(worker.is_alive())
+                    self.assertFalse(pool.has_unconfirmed_close)
+                    started = handler.handle({"op": "start_attempt", "attempt_id": "att_after_shed", "dry_run": True})
+                    self.assertTrue(started["ok"], started.get("error"))
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                release.set()
+                handler.cleanup_all(reason="test_end")
+
+    def test_listener_serves_health_during_idle_expiry(self) -> None:
+        closing, release = threading.Event(), threading.Event()
+
+        def slow_close(_):
+            closing.set()
+            release.wait(5)
+
+        with tempfile.TemporaryDirectory() as td, socket.socket(socket.AF_UNIX) as listener:
+            root = Path(td)
+            pool, handler, *_ = self._make_handler_env(root, on_close=slow_close)
+            pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK"])
+            self.assertTrue(handler.handle({"op": "start_attempt", "attempt_id": "att_socket_idle", "dry_run": True})["ok"])
+            handler._last_activity_ts -= self.mod.DEFAULT_ATTEMPT_IDLE_SEC + 1
+            path = root / "exec.sock"
+            listener.bind(str(path))
+            listener.listen(4)
+            signals = {}
+            with patch.object(self.mod.signal, "signal", side_effect=signals.__setitem__), \
+                    ThreadPoolExecutor(max_workers=1) as server:
+                serving = server.submit(self.mod.serve_forever, listener, handler, {os.geteuid()})
+                try:
+                    self.assertTrue(closing.wait(2))
+                    reply = UnixSocketExecClient(path).health(timeout_sec=0.8)
+                    self.assertTrue(reply["ok"], reply.get("error"))
+                    self.assertFalse(handler.handle({"op": "start_attempt", "attempt_id": "att_too_early", "dry_run": True})["ok"])
+                finally:
+                    release.set()
+                    signals[signal.SIGTERM](signal.SIGTERM, None)
+                    self.assertEqual(serving.result(timeout=5), 0)
+            self.assertIsNone(handler._active_attempt_id)
+
+    def test_health_handler_does_not_block_on_slow_ram_shed_and_preserves_protection(self) -> None:
+        close_started = threading.Event()
+        release_close = threading.Event()
+
+        def _slow_close(bk: str) -> None:
+            del bk
+            close_started.set()
+            release_close.wait(timeout=3.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, mem_p, _alive, _launch_log, close_log = self._make_handler_env(
+                Path(td), mem_gib=10.5, on_close=_slow_close
+            )
+            sock_path = Path("/tmp") / f"sb_r31c_h_{os.getpid()}.sock"
+            if sock_path.exists():
+                sock_path.unlink()
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stop_ev = threading.Event()
+            srv_thread: threading.Thread | None = None
+            try:
+                pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
+                self._set_mem(mem_p, 9.4)
+
+                listener.bind(str(sock_path))
+                os.chmod(str(sock_path), 0o600)
+                listener.listen(4)
+                listener.settimeout(0.1)
+
+                def _serve_sock() -> None:
+                    allowed = {os.geteuid()}
+                    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="test-exec-rpc") as rpc_pool:
+                        while not stop_ev.is_set():
+                            try:
+                                conn, _ = listener.accept()
+                            except socket.timeout:
+                                continue
+                            except OSError:
+                                break
+                            rpc_pool.submit(
+                                self.mod._handle_client_conn,
+                                conn,
+                                handler,
+                                allowed,
+                                stop_ev.is_set,
+                            )
+
+                srv_thread = threading.Thread(target=_serve_sock, daemon=True)
+                srv_thread.start()
+
+                t0 = time.monotonic()
+                res_health = handler.handle({"op": "health"})
+                elapsed_health = time.monotonic() - t0
+                self.assertTrue(res_health["ok"])
+                self.assertLess(elapsed_health, 0.5, f"health blocked for {elapsed_health:.2f}s during low-RAM shed")
+
+                t1 = time.monotonic()
+                res_ws = handler.handle({"op": "warm_status"})
+                elapsed_ws = time.monotonic() - t1
+                self.assertTrue(res_ws["ok"])
+                self.assertLess(elapsed_ws, 0.5, f"warm_status blocked for {elapsed_ws:.2f}s during low-RAM shed")
+
+                ec = UnixSocketExecClient(sock_path)
+                t2 = time.monotonic()
+                res_rpc = ec.health(timeout_sec=0.8)
+                elapsed_rpc = time.monotonic() - t2
+                self.assertTrue(res_rpc["ok"], res_rpc)
+                self.assertLess(elapsed_rpc, 0.8)
+
+                self.assertTrue(close_started.wait(timeout=1.0), "background RAM shed did not start")
+
+                maint_starts: list[str] = []
+                real_start = threading.Thread.start
+
+                def _spy_start(thread_self: threading.Thread) -> None:
+                    if thread_self.name.startswith("exec-warm-maint"):
+                        maint_starts.append(thread_self.name)
+                    real_start(thread_self)
+
+                t3 = time.monotonic()
+                with patch.object(threading.Thread, "start", _spy_start):
+                    for _ in range(15):
+                        r = handler.handle({"op": "health"})
+                        self.assertTrue(r["ok"])
+                elapsed_burst = time.monotonic() - t3
+                self.assertLess(elapsed_burst, 0.5, f"health burst blocked for {elapsed_burst:.2f}s")
+                self.assertLessEqual(len(maint_starts), 1, maint_starts)
+
+                release_close.set()
+                expected_shed = ["TipsportSK", "Stake", "Synottip", "Tipos"]
+                self.assertTrue(
+                    self._wait_until(lambda: close_log == expected_shed, timeout=2.0),
+                    f"expected shed {expected_shed}, got {close_log}",
+                )
+                self.assertTrue(
+                    self._wait_until(
+                        lambda: handler.handle({"op": "health"})["warm_pool"]["state"] == "ready",
+                        timeout=2.0,
+                    )
+                )
+                snap = handler.handle({"op": "health"})["warm_pool"]
+                for kept in ("FortunaSK", "NikeSK"):
+                    self.assertEqual(snap["browsers"][kept]["state"], "ready", kept)
+                for shed_bk in expected_shed:
+                    self.assertEqual(snap["browsers"][shed_bk]["state"], "off", shed_bk)
+
+                maint_starts.clear()
+                with patch.object(threading.Thread, "start", _spy_start):
+                    r_after = handler.handle({"op": "health"})
+                self.assertTrue(r_after["ok"])
+                self.assertEqual(maint_starts, [])
+            finally:
+                release_close.set()
+                stop_ev.set()
+                try:
+                    listener.close()
+                except OSError:
+                    pass
+                if srv_thread is not None:
+                    srv_thread.join(timeout=3.0)
+                if sock_path.exists():
+                    try:
+                        sock_path.unlink()
+                    except OSError:
+                        pass
+                handler.cleanup_all(reason="test_end")
+
+    def test_health_handler_does_not_block_on_dead_slot_liveness_close(self) -> None:
+        close_started = threading.Event()
+        release_close = threading.Event()
+
+        def _slow_close(bk: str) -> None:
+            if bk == "Synottip":
+                close_started.set()
+                release_close.wait(timeout=3.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, _mem_p, alive, _launch_log, close_log = self._make_handler_env(
+                Path(td), mem_gib=10.5, on_close=_slow_close
+            )
+            try:
+                pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK", "Synottip"])
+                alive["Synottip"] = False
+
+                t0 = time.monotonic()
+                res = handler.handle({"op": "health"})
+                elapsed = time.monotonic() - t0
+                self.assertTrue(res["ok"])
+                self.assertLess(elapsed, 0.5, f"health blocked for {elapsed:.2f}s on dead slot close")
+                wp = res["warm_pool"]
+                self.assertEqual(wp["state"], "degraded")
+                self.assertEqual(wp["browsers"]["Synottip"]["state"], "error")
+                self.assertEqual(wp["browsers"]["Synottip"]["last_error"], "browser_process_exited")
+                self.assertEqual(wp["browsers"]["FortunaSK"]["state"], "ready")
+                self.assertEqual(wp["browsers"]["NikeSK"]["state"], "ready")
+
+                self.assertTrue(close_started.wait(timeout=1.0), "background dead-slot reap did not start")
+
+                maint_starts: list[str] = []
+                real_start = threading.Thread.start
+
+                def _spy_start(thread_self: threading.Thread) -> None:
+                    if thread_self.name.startswith("exec-warm-maint"):
+                        maint_starts.append(thread_self.name)
+                    real_start(thread_self)
+
+                t1 = time.monotonic()
+                with patch.object(threading.Thread, "start", _spy_start):
+                    res2 = handler.handle({"op": "health"})
+                elapsed2 = time.monotonic() - t1
+                self.assertTrue(res2["ok"])
+                self.assertLess(elapsed2, 0.5)
+                self.assertEqual(maint_starts, [])
+                self.assertEqual(res2["warm_pool"]["browsers"]["Synottip"]["state"], "error")
+                self.assertEqual(res2["warm_pool"]["browsers"]["Synottip"]["last_error"], "browser_process_exited")
+
+                release_close.set()
+                self.assertTrue(self._wait_until(lambda: "Synottip" in close_log, timeout=2.0))
+                self.assertTrue(
+                    self._wait_until(lambda: pool._slots["Synottip"].adapter is None, timeout=2.0)
+                )
+                self.assertEqual(pool._slots["Synottip"].state, "error")
+            finally:
+                release_close.set()
+                handler.cleanup_all(reason="test_end")
+
+    def test_health_handler_does_not_block_during_teardown_or_idle_expiry(self) -> None:
+        with self.subTest(scenario="concurrent_warm_teardown"):
+            close_started = threading.Event()
+            release_close = threading.Event()
+
+            def _slow_close(bk: str) -> None:
+                del bk
+                close_started.set()
+                release_close.wait(timeout=3.0)
+
+            with tempfile.TemporaryDirectory() as td:
+                pool, handler, _mem_p, _alive, _launch_log, _close_log = self._make_handler_env(
+                    Path(td), mem_gib=10.5, on_close=_slow_close
+                )
+                td_res: dict[str, object] = {}
+                td_thread: threading.Thread | None = None
+                try:
+                    pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK"])
+                    td_thread = threading.Thread(
+                        target=lambda: td_res.update(
+                            handler.handle({"op": "warm_teardown", "reason": "test_teardown"})
+                        ),
+                        daemon=True,
+                    )
+                    td_thread.start()
+                    self.assertTrue(close_started.wait(timeout=1.0))
+
+                    maint_starts: list[str] = []
+                    real_start = threading.Thread.start
+
+                    def _spy_start(thread_self: threading.Thread) -> None:
+                        if thread_self.name.startswith("exec-warm-maint"):
+                            maint_starts.append(thread_self.name)
+                        real_start(thread_self)
+
+                    t0 = time.monotonic()
+                    with patch.object(threading.Thread, "start", _spy_start):
+                        res = handler.handle({"op": "health"})
+                    elapsed = time.monotonic() - t0
+                    self.assertTrue(res["ok"])
+                    self.assertLess(elapsed, 0.5)
+                    self.assertEqual(res["warm_pool"]["state"], "tearing_down")
+                    self.assertEqual(maint_starts, [])
+
+                    release_close.set()
+                    td_thread.join(timeout=3.0)
+                    self.assertFalse(td_thread.is_alive())
+                    self.assertTrue(td_res.get("ok"), td_res)
+                    self.assertEqual(handler.handle({"op": "health"})["warm_pool"]["state"], "off")
+                finally:
+                    release_close.set()
+                    if td_thread is not None:
+                        td_thread.join(timeout=3.0)
+                    handler.cleanup_all(reason="test_end")
+
+        with self.subTest(scenario="idle_active_attempt"):
+            close_started = threading.Event()
+            release_close = threading.Event()
+
+            def _slow_close(bk: str) -> None:
+                del bk
+                close_started.set()
+                release_close.wait(timeout=3.0)
+
+            with tempfile.TemporaryDirectory() as td:
+                pool, handler, _mem_p, _alive, _launch_log, _close_log = self._make_handler_env(
+                    Path(td), mem_gib=10.5, on_close=_slow_close
+                )
+                try:
+                    pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK"])
+                    started = handler.handle(
+                        {"op": "start_attempt", "attempt_id": "att_r31c_idle_health", "dry_run": True}
+                    )
+                    self.assertTrue(started["ok"], started)
+                    with handler._state_lock:
+                        handler._last_activity_ts = time.monotonic() - (self.mod.DEFAULT_ATTEMPT_IDLE_SEC + 10.0)
+
+                    t0 = time.monotonic()
+                    res = handler.handle({"op": "health"})
+                    elapsed = time.monotonic() - t0
+                    self.assertTrue(res["ok"])
+                    self.assertLess(elapsed, 0.5, f"health blocked for {elapsed:.2f}s on idle expiry")
+                    self.assertFalse(close_started.is_set(), "health triggered synchronous idle-expiry teardown")
+                finally:
+                    release_close.set()
+                    handler.cleanup_all(reason="test_end")
+
+    def test_health_handler_survives_maintenance_thread_exhaustion_and_recovers(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, mem_p, _alive, _launch_log, close_log = self._make_handler_env(
+                Path(td), mem_gib=10.5
+            )
+            try:
+                pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK", "Tipos"])
+                self._set_mem(mem_p, 9.4)
+
+                with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                    res = handler.handle({"op": "health"})
+
+                self.assertTrue(res["ok"])
+                self.assertFalse(pool._maint_active)
+                self.assertIsNone(pool._maint_thread)
+                self.assertEqual(close_log, [])
+
+                res2 = handler.handle({"op": "health"})
+                self.assertTrue(res2["ok"])
+                self.assertTrue(self._wait_until(lambda: close_log == ["Tipos"], timeout=2.0), close_log)
+                self.assertTrue(pool.has_active_slot("FortunaSK"))
+                self.assertTrue(pool.has_active_slot("NikeSK"))
+                self.assertFalse(pool.has_active_slot("Tipos"))
+            finally:
+                handler.cleanup_all(reason="test_end")
+
+    def test_warm_status_does_not_wait_for_unrelated_launch(self):
+        with tempfile.TemporaryDirectory() as td:
+            pool, _, _, _ = self._make_pool_env(Path(td), mem_gib=13)
+            held, release, completed = threading.Event(), threading.Event(), threading.Event()
+            state = {}
+            def launch():
+                with pool._slots["Synottip"].lock:
+                    held.set()
+                    release.wait(5)
+            def observe():
+                state.update(pool.warm_status(include_bookmakers=("Synottip",)))
+                completed.set()
+            pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK"])
+            holder, observer = threading.Thread(target=launch), threading.Thread(target=observe)
+            holder.start()
+            try:
+                self.assertTrue(held.wait(2))
+                observer.start()
+                self.assertTrue(completed.wait(1), "health waited for a bookmaker's launch lock")
+                self.assertEqual(state["browsers"]["FortunaSK"]["state"], "ready")
+                self.assertEqual(state["browsers"]["Synottip"]["state"], "warming")
+                self.assertIsNone(state["browsers"]["Synottip"]["parked_url"])
+            finally:
+                release.set()
+                holder.join(3)
+                if observer.ident is not None:
+                    observer.join(3)
+                pool.warm_teardown(reason="test_end")
 
     def test_ram_thresholds_10_2_admit_9_5_shed_and_9_hard_floor(self) -> None:
         self.assertEqual(self.mod.WARM_ADMIT_MIN_MEM_GIB, 10.2)
