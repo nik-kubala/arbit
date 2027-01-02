@@ -19,7 +19,9 @@
   Stav vracia `pilot_policy`, `pilot_policy_limits` a `pilot_live_pairs`. Ide o usporiadané
   dvojice so spoločným overením brokera, účtov, relácií, politiky a prístupov. Pri zapínaní
   sa kontrola opakuje. Každý trh vyžaduje vlastné platné náklady. Čas pozorovania ani koniec
-  platnosti dokladu nesmú byť skoršie ako pri rezervácii.
+  platnosti dokladu nesmú byť skoršie ako pri rezervácii. Denné riziko zahŕňa aj zostávajúce
+  náklady každej otvorenej nohy zo starších povolení, aj cez polnoc. Prijatá čiastočná platba
+  zníži túto rezervu o zaúčtovaný poplatok. Po úplnom vyrovnaní rozhoduje skutočný výsledok.
 - `pilot_plan/v2`: dve rôzne kancelárie, zhodný šport a trh, úplné pokrytie, natívne výbery,
   presné ceny ako `str(Fraction)` a celé eurá. Identita ≥60 %, rozdiel štartov ≤900 s.
   Chýbajúce overenie pravidiel a rozdiel pri odklade sú varovania. Konflikt identity, trhu

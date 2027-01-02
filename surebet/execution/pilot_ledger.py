@@ -81,9 +81,9 @@ _BT_BOOK_TO_CANON = {v: k for k, v in _CANON_TO_BT_BOOK.items()}
 _DEFAULT_LIVE_ACCOUNT_MAX_AGE_US = 86_400 * 1_000_000
 # Both reservation versions, with the exact cents approved for each leg.
 _RESERVATIONS = """(SELECT reservation_id,binding,reserved_at,100 AS leg1_cents,100 AS leg2_cents,
-        'one_shot_consumed' AS event_type FROM pilot_finance_v1_reservations
+        'one_shot_consumed' AS event_type,0 AS cost_cents,NULL AS authorization FROM pilot_finance_v1_reservations
     UNION ALL SELECT reservation_id,binding,reserved_at,leg1_cents,leg2_cents,
-        'pilot_v2_reserved' FROM pilot_finance_v2_reservations)"""
+        'pilot_v2_reserved',cost_cents,authorization FROM pilot_finance_v2_reservations)"""
 _ODDS_RE = re.compile(r"^[1-9][0-9]*(?:\.[0-9]*[1-9])?$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _STRONG_EVIDENCE_TYPES = frozenset({"operator_receipt", "account_history", "account_statement", "support", "legacy"})
@@ -1292,7 +1292,8 @@ class PilotLedgerBridge:
         loss, exposure = risk.amounts()
         if risk.own != sum(stakes):
             raise PilotConflictError("exposure_unknown")
-        if loss + exposure + sum(grant.costs) > PILOT_V2_LIMITS.daily_loss_cents:
+        # Unlike pre-reservation admission, this cut already includes our own costs.
+        if loss + exposure > PILOT_V2_LIMITS.daily_loss_cents:
             raise PilotConflictError("daily_loss_limit")
         # The accepted first stake already left its account; only the second needs cash.
         self._check_page_tx(db, store, pair, (0 if second else stakes[0], stakes[1]), balances, now)
@@ -1723,6 +1724,24 @@ class PilotLedgerBridge:
         with self.submission_snapshot() as db, store._sync_transaction(guard=True):
             return self._one_shot_risk_tx(db, store, self._now_us()).amounts()
 
+    @staticmethod
+    def _reserved_costs(attempt):
+        """Recover each leg's ceiling without reapplying today's access policy to history."""
+        from .pilot_micro import PilotGrant
+        try:
+            grant = PilotGrant(attempt["authorization"])
+            stakes = (attempt["leg1_cents"], attempt["leg2_cents"])
+            pair = (attempt["leg1_bookmaker"], attempt["leg2_bookmaker"])
+            if (grant.binding == attempt["binding"] and grant.attempt_id == attempt["attempt_id"]
+                    and grant.pair == pair and grant.stakes_cents == stakes
+                    and grant.tariff.wire["pair"] == list(pair)):
+                costs = grant.tariff._check().leg_costs(stakes)
+                if sum(costs) == attempt["cost_cents"]:
+                    return costs
+        except (PilotConflictError, ValueError, TypeError, KeyError, IndexError, ArithmeticError):
+            pass
+        raise PilotLedgerError("exposure_unknown", "Unbound reservation costs")
+
     def _one_shot_risk_tx(self, db, store, now_us, *, pending=None, attempt_id=None,
                           page_balances=False) -> _ReconciledRisk:
         """Reconcile every attempt under BT → (execution) → pilot writer locks, before any write."""
@@ -1735,8 +1754,10 @@ class PilotLedgerBridge:
         if store._conn.execute("PRAGMA foreign_key_check").fetchone():
             raise PilotLedgerError("exposure_unknown", "Orphan financial evidence")
         unbooked = own = 0
+        open_costs = {}
         for attempt in store._conn.execute(
-                "SELECT a.*,r.reservation_id,r.event_type,r.leg1_cents,r.leg2_cents FROM pilot_attempts a "
+                "SELECT a.*,r.reservation_id,r.event_type,r.leg1_cents,r.leg2_cents,"
+                "r.cost_cents,r.authorization,r.binding FROM pilot_attempts a "
                 f"LEFT JOIN {_RESERVATIONS} r ON a.attempt_id=r.reservation_id "
                 "WHERE a.mode='LIVE' OR r.reservation_id IS NOT NULL OR EXISTS "
                 "(SELECT 1 FROM pilot_submit_intents i WHERE i.attempt_id=a.attempt_id)"):
@@ -1753,7 +1774,8 @@ class PilotLedgerBridge:
             if not reserved and not claims and not crash and attempt["status"] == "MANUAL_INTERVENTION_REQUIRED":
                 raise PilotLedgerError("exposure_unknown", "Unverified manual intervention")
             parent = None
-            hold = 0
+            costs = self._reserved_costs(attempt) if versioned else (0, 0)
+            hold = hold_cost = 0
             for leg, phase in enumerate(("LEG1", "LEG2"), 1):
                 book = attempt[phase.lower() + "_bookmaker"]
                 claim = claims.get(phase)
@@ -1780,19 +1802,25 @@ class PilotLedgerBridge:
                                                (debit["id"],)).fetchone()[0]
                         if attempt["status"] == "STORNO_CONFIRMED" and principal:
                             raise PilotLedgerError("exposure_unknown", "Refund not credited")
+                        if principal and costs[leg - 1]:
+                            if debit["id"] in open_costs:
+                                raise PilotLedgerError("exposure_unknown", "Duplicate ticket cost")
+                            open_costs[debit["id"]] = costs[leg - 1]
                         own += principal if aid == attempt_id else 0
                 elif upper is not None:
                     raise PilotLedgerError("exposure_unknown", "Missing incident debit")
                 elif reserved and not claim and attempt["status"] in ("IN_PROGRESS", "MANUAL_INTERVENTION_REQUIRED"):
                     hold += attempt[f"leg{leg}_cents"]
+                    hold_cost += costs[leg - 1]
             if reserved and aid in crash_holds:
-                crash_holds[aid] = hold
+                crash_holds[aid] = hold + hold_cost
             elif aid not in resolved or (not claims and not versioned):
-                unbooked += hold
+                unbooked += hold + hold_cost
                 own += hold if aid == attempt_id else 0
         if unbound:
             raise PilotLedgerError("exposure_unknown", "Incident without a matching reservation")
-        loss, outstanding = self._financial_risk_tx(db, now_us, page_balances=page_balances)
+        loss, outstanding = self._financial_risk_tx(db, now_us, page_balances=page_balances,
+                                                     open_costs=open_costs)
         return _ReconciledRisk(loss, outstanding, unbooked, crash_holds, own)
 
     def financial_risk(self) -> tuple[int, int]:
@@ -1846,7 +1874,7 @@ class PilotLedgerBridge:
         return opening
 
     @staticmethod
-    def _financial_risk_tx(db, now_us, *, page_balances=False):
+    def _financial_risk_tx(db, now_us, *, page_balances=False, open_costs=None):
         _bt_journal.verify(db)
         # With independently observed page balances an account-level statement
         # review is not evidence. Any ticket or operation review still is.
@@ -1857,7 +1885,7 @@ class PilotLedgerBridge:
                 or any(submission_conflict(t) for t in submission_rows(db))):
             raise PilotLedgerError("account_unverified", "Ledger requires review")
         start, end = (int(t) * 1_000_000 for t in bratislava_day_bounds(now_us // 1_000_000))
-        loss = outstanding = 0
+        loss = outstanding = remaining_fees = 0
         rows = db.execute("""
             SELECT t.id,t.account,t.submission,t.accepted_minor,a.currency,a.scale,
                    SUM(x.open_cost) AS principal,SUM(x.settled_cost) AS settled,
@@ -1874,7 +1902,7 @@ class PilotLedgerBridge:
                 continue
             if row["currency"] != "EUR" or row["scale"] != 2:
                 raise PilotLedgerError("account_unverified", "Unsupported financial scope")
-            pending = settled = 0
+            pending = settled = paid_fees = 0
             events = _bt_receipts._load_events(db, row["id"])
             opening = PilotLedgerBridge._opening_parts_tx(db, row, events)
             for decision in _bt_receipts._decisions(db, events, row["id"]):
@@ -1913,14 +1941,19 @@ class PilotLedgerBridge:
                     raise PilotLedgerError("invalid_ticket_split", "Inconsistent payment split")
                 if start <= at < end:
                     loss += max(0, cost - gross) + fee
+                paid_fees += fee
             if (row["principal"] is None or row["principal"] < pending or row["settled"] != settled
                     or row["turnover"] != row["accepted_minor"]
                     or row["principal"] + settled != row["accepted_minor"]):
                 raise PilotLedgerError("invalid_ticket_split", "Inconsistent ticket split")
             outstanding += row["principal"]
+            if open_costs and row["principal"]:
+                # The bound covers the whole ticket. Effective credits consume
+                # it once, even across midnight; a pending credit consumes none.
+                remaining_fees += max(0, open_costs.get(row["id"], 0) - paid_fees)
         if outstanding != db.execute("SELECT COALESCE(SUM(open_cost+held),0) FROM entries").fetchone()[0]:
             raise PilotLedgerError("exposure_unknown", "Unattributed exposure")
-        return loss, outstanding
+        return loss, outstanding + remaining_fees
 
     def exposure_cents(self, *, require_active=(), require_opening=True) -> dict[str, int]:
         """Open cost + holds, including unknown submissions and all accounts, even paused ones.

@@ -623,7 +623,7 @@ class Attempts(Lab):
                 self.assertIn("previous_attempt_unresolved", self.store.build_status()["enable_live_blockers"])
 
     def test_storno_needs_its_credit_before_the_next_attempt(self):
-        grant = self.grant()
+        grant = self.grant(tariff=PilotTariff.from_wire(evidence(costs=[[3] * 24, [2] * 24])))
         self.reserve(grant)
         self.claim(grant, "LEG1")
         first = self.accept(grant, 1)
@@ -632,6 +632,7 @@ class Attempts(Lab):
         self.now += 1
         self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
             "attempt1", first.op_id, first.ticket_id, "attempt1-1", PAIR[0], 1200, self.us(), self.us(), "cancel", "credit"))
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 0))
         self.reserve(self.grant("attempt2"))
 
     def test_limits_recheck_at_claim_and_press(self):
@@ -673,6 +674,81 @@ class Attempts(Lab):
                 else:
                     self.reserve(self.grant())
                     self.finish(self.grant(), PilotAttemptStatus.ABORTED)
+
+    def _open_with_costs(self):
+        grant = self.grant(tariff=PilotTariff.from_wire(evidence(costs=[[3] * 24, [2] * 24])))
+        self.reserve(grant)
+        self.claim(grant, "LEG1")
+        self.check(grant, "LEG1", claimed=True)
+        first = self.accept(grant, 1)
+        self.claim(grant, "LEG2")
+        self.check(grant, "LEG2", claimed=True)
+        self.accept(grant, 2, first)
+        self.finish(grant, PilotAttemptStatus.HEDGED)
+        return first
+
+    def _loss(self, amount, ref):
+        ticket = self.bridge.record_leg1_placed(PilotLegFill(
+            audit_attempt_id=ref, bookmaker=PAIR[0], ticket_id=ref, stake_cents=amount,
+            odds="2.1", accepted_us=self.us(), home="C", away="D"))
+        self.bridge.reconcile_ticket("LOSS", ticket_id=ticket.ticket_id, at_us=self.us(), evidence_ref=ref)
+
+    def test_open_ticket_costs_survive_until_credit_and_cross_midnight(self):
+        first = self._open_with_costs()
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 2305))
+        ids = dict(op=first.op_id, ticket=first.ticket_id)
+        def proof(ref):
+            return dict(type="account_history", at_us=self.us(), reference=ref)
+        part = _cmd(self.ledger, "decision", dict(result="void", cost_minor=500,
+                    decided_us=self.us(), evidence=proof("partial")), **ids)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 2305))
+        _cmd(self.ledger, "credit", dict(decision_seq=part["detail"]["seq"], cost_minor=500,
+             gross_minor=500, fee_minor=1, credited_us=self.us(), evidence=proof("partial-credit")), **ids)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (1, 1804))
+        self.now += 86400
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 1804))
+        _cmd(self.ledger, "decision", dict(result="lost", cost_minor=700,
+             decided_us=self.us(), evidence=proof("remaining")), **ids)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (700, 1102))
+
+    def test_previous_hedge_costs_veto_reservation_above_daily_cap(self):
+        self._open_with_costs()
+        self._loss(95_400, "old")
+        self.refuse("daily_loss_limit", self.reserve, self.grant("attempt2"))
+        self.assertIsNone(self.store.pilot_reservation("attempt2"))
+
+    def test_current_reservation_costs_are_charged_once_and_release_on_refusal(self):
+        def risk():
+            with self.bridge.submission_snapshot() as db, self.store._sync_transaction(guard=True):
+                return self.bridge._one_shot_risk_tx(db, self.store, self.us(), page_balances=True).amounts()
+
+        self._loss(97_695, "old")
+        grant = self.grant(tariff=PilotTariff.from_wire(evidence(costs=[[3] * 24, [2] * 24])))
+        self.reserve(grant)
+        self.assertEqual(risk(), (97_695, 2305))
+        self.claim(grant, "LEG1")
+        self.check(grant, "LEG1", claimed=True)
+        self.store.resolve_submit(grant.attempt_id, "LEG1", "REJECTED")
+        self.finish(grant, PilotAttemptStatus.ABORTED)
+        self.assertEqual(risk(), (97_695, 0))
+
+    def test_new_loss_while_preparing_blocks_intent_including_earlier_costs(self):
+        self._open_with_costs()
+        grant = self.grant("attempt2")
+        self.reserve(grant)
+        self._loss(95_396, "late")
+        self.refuse("daily_loss_limit", self.claim, grant, "LEG1")
+        self.assertFalse(self.store.pending_submits())
+
+    def test_previous_costs_at_exact_cap_and_one_cent_over_before_press(self):
+        self._open_with_costs()
+        self._loss(95_395, "old")
+        grant = self.grant("attempt2")
+        self.reserve(grant)
+        self.claim(grant, "LEG1")
+        self.check(grant, "LEG1", claimed=True)
+        self._loss(1, "late")
+        self.refuse("daily_loss_limit", self.check, grant, "LEG1", claimed=True)
 
     def test_page_cash_replaces_the_statement_but_never_the_booking(self):
         with self.ledger.locked() as db:
