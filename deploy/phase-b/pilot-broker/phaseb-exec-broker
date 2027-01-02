@@ -1705,6 +1705,7 @@ class _WarmBrowserPoolManager:
         self._desired_reason: str = "mode_off"
         self._logged_in_warm_bks: tuple[str, ...] | None = None
         self._busy_bookmakers_fn: Callable[[], frozenset[str]] | None = None
+        self._on_close_confirmed: Callable[[], None] | None = None
         self._slot_holdoff_until: dict[str, float] = {bk: 0.0 for bk in WARM_ALL_BOOKMAKER_ORDER}
         self._warm_gen: int = 0
         self._warm_cancel_event = threading.Event()
@@ -2135,6 +2136,10 @@ class _WarmBrowserPoolManager:
         with self._pool_lock:
             self._closing.discard(slot.bookmaker)
             self._updated_at = time.time()
+            confirmed = proc is not None and not self._closing and not self._tearing_down
+        # File-lock operations may take the pool lock. Never call back under it.
+        if confirmed and self._on_close_confirmed is not None:
+            self._on_close_confirmed()
 
         if was_live:
             # One journal line per real close; an already-closed slot logs nothing.
@@ -2998,6 +3003,8 @@ class _WarmBrowserPoolManager:
             with self._pool_lock:
                 self._tearing_down = False
                 self._updated_at = time.time()
+            if self._on_close_confirmed is not None and not self.has_unconfirmed_close:
+                self._on_close_confirmed()
             return self.warm_status(allow_blocking_close=False)
 
         if self.has_unconfirmed_close:
@@ -3571,6 +3578,7 @@ class ExecBrokerHandler:
         self._close_failed = False
         self._lock_fd: int | None = None
         self._warm_lock_fd: int | None = None
+        self._warm_unlock_pending = False
         self._active_attempt_id: str | None = None
         self._used_attempt_ids: set[str] = set()
         self._starting_attempt = False
@@ -3592,6 +3600,8 @@ class ExecBrokerHandler:
         self._pending_warm_teardown_reason: str | None = None
         if hasattr(self._browsers, "_busy_bookmakers_fn"):
             self._browsers._busy_bookmakers_fn = self._busy_warm_bookmakers
+        if hasattr(self._browsers, "_on_close_confirmed"):
+            self._browsers._on_close_confirmed = self._finish_deferred_warm_unlock
         self._financial = self._live_plan = None
         self._dry_plan = None
         self._pilot_path: str | None = None
@@ -3801,6 +3811,8 @@ class ExecBrokerHandler:
             if self._lock_fd is not None:
                 return False
             if self._warm_lock_fd is not None:
+                # The next launch has taken ownership before the close callback.
+                self._warm_unlock_pending = False
                 return True
             self._lock_file.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -3820,10 +3832,17 @@ class ExecBrokerHandler:
                     pass
                 return False
 
+    def _finish_deferred_warm_unlock(self) -> None:
+        with self._file_lock_mutex:
+            if self._warm_unlock_pending:
+                self._release_warm_lock()
+
     def _release_warm_lock(self) -> None:
         with self._file_lock_mutex:
             if self._close_blocked() or self._pending_warm_teardown_reason:
+                self._warm_unlock_pending = self._warm_lock_fd is not None
                 return
+            self._warm_unlock_pending = False
             if self._warm_lock_fd is not None:
                 try:
                     fcntl.flock(self._warm_lock_fd, fcntl.LOCK_UN)
@@ -3976,13 +3995,26 @@ class ExecBrokerHandler:
             session = self._active_audit_session
         self._finish_attempt_cleanup(reason=reason or "shutdown", expected_session=session, full_cleanup=True)
 
-    def check_idle_expiry(self) -> None:
+    def check_idle_expiry(self, *, background: bool = False) -> threading.Thread | None:
         with self._state_lock:
             if (self._active_attempt_id is None or self._cleanup_in_flight or self._bookmaker_op_in_flight
                     or time.monotonic() - self._last_activity_ts <= DEFAULT_ATTEMPT_IDLE_SEC):
                 return
             self._cleanup_in_flight = True
             session = self._active_audit_session
+            if background:
+                worker = threading.Thread(
+                    target=self._finish_attempt_cleanup,
+                    kwargs={"reason": "idle_timeout", "expected_session": session},
+                    name="exec-idle-cleanup",
+                )
+                try:
+                    worker.start()
+                except RuntimeError:
+                    # Keep the owner and retry expiry on the next listener tick.
+                    self._cleanup_in_flight = False
+                    return None
+                return worker
         self._finish_attempt_cleanup(reason="idle_timeout", expected_session=session)
 
     def _start_conflict(self, attempt_id: str) -> dict[str, Any] | None:
@@ -5757,6 +5789,7 @@ def serve_forever(
                 failure.add_note(f"{name} also failed: {type(exc).__name__}")
 
     conn_pool = None
+    idle_worker = None
     conn = None
     try:
         signal.signal(signal.SIGTERM, _on_sig)
@@ -5766,7 +5799,8 @@ def serve_forever(
         if managed and not stopping():
             phase_b_guard.notify(b"READY=1")
         while not stopping():
-            handler.check_idle_expiry()
+            if idle_worker is None or not idle_worker.is_alive():
+                idle_worker = handler.check_idle_expiry(background=True)
             if stopping():
                 break
             try:
@@ -5805,6 +5839,8 @@ def serve_forever(
             finish_step("client close", conn.close)
         if conn_pool is not None:
             finish_step("connection drain", lambda: conn_pool.shutdown(wait=True))
+        if idle_worker is not None:
+            finish_step("idle cleanup drain", idle_worker.join)
         finish_step("broker cleanup", lambda: handler.cleanup_all(reason="broker_exit"))
     if failure is not None:
         raise failure
