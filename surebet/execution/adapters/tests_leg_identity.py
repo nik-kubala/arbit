@@ -63,6 +63,16 @@ class LegIdentityTest(unittest.TestCase):
             for rejected in (False, True):
                 row, context = _case(leg, rejected)
                 other, swapped = _case(3 - leg, rejected)
+                if leg == 2 and not rejected:
+                    # Nike may now be first, but a first-leg acceptance needs
+                    # protection. Isolate that failure before testing the role.
+                    with self.assertRaises(ReceiptError) as error:
+                        bind_provider_receipt([dict(row, leg=1)], **context)
+                    self.assertEqual(error.exception.reason_code, "receipt_terms_invalid")
+                    terms = dict(storno_activated=True, ticket_storno_deadline_at=1050)
+                    row.update(terms)
+                    context["result"] = replace(context["result"], **terms)
+                self.assertEqual(bind_provider_receipt([row], **context).leg, leg)
                 for wrong, expected in ((dict(row, leg=3 - leg), context), (other, context),
                                         (row, context | dict(request=swapped["request"]))):
                     with self.subTest(leg=leg, rejected=rejected), self.assertRaises(ReceiptError) as error:
