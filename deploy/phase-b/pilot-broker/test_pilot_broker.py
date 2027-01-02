@@ -934,7 +934,7 @@ class TestPilotBroker(unittest.TestCase):
             "MemoryHigh=3072M",
             "MemoryMax=3584M",
             "MemorySwapMax=0",
-            "TasksMax=512",
+            "TasksMax=1024",
             "Nice=10",
             "NoNewPrivileges=yes",
             "ProtectSystem=strict",
