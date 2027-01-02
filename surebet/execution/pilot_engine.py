@@ -3119,7 +3119,7 @@ class PilotEngine:
             if grant:
                 grant.current(self._exec_client)
                 try:
-                    reservation = grant.reserve(self.ledger_bridge, self.store, balances, admission)
+                    reservation = grant.reserve(self.ledger_bridge, self.store, balances, admission, self.journal)
                 except (PilotConflictError, PilotPreconditionError):
                     raise
                 except Exception as exc:
